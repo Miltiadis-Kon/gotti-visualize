@@ -1,0 +1,366 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>G TERMINAL — Multi-Strategy Engine &amp; Live Trading Terminal</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600;700&family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- TOP GLOBAL BAR (GEXWIRE STYLE) -->
+    <header class="topbar">
+      <div class="brand-group">
+        <div class="brand-logo">G</div>
+        <span class="brand-name">G TERMINAL</span>
+        <span class="brand-ver">v3.1-LIVE</span>
+        <select id="strategy-select" class="strat-select" title="Select Trading Strategy"></select>
+        <div class="mode-pills" role="group" aria-label="Execution Mode">
+          <button class="mode-btn active" data-mode="replay">REPLAY</button>
+          <button class="mode-btn" data-mode="live_monitor">LIVE</button>
+          <button class="mode-btn mode-auto" data-mode="live_auto">AUTO PAPER</button>
+        </div>
+        <span class="feed-pill" id="feed-status-pill"><span class="pulse-dot"></span> REPLAY</span>
+      </div>
+
+      <div class="view-tabs" role="tablist">
+        <button class="tab-btn active" data-view="split">SPLIT</button>
+        <button class="tab-btn" data-view="terminal">TERMINAL</button>
+        <button class="tab-btn" data-view="engine">ENGINE</button>
+        <button class="tab-btn" data-view="history">HISTORY</button>
+        <button class="tab-btn" data-view="intel">INTEL</button>
+      </div>
+
+      <div class="search-group">
+        <input id="custom-ticker-input" type="text" placeholder="TICKER (NVDA, SPY...)" autocomplete="off" />
+        <button id="load-custom-btn" class="btn-accent">LOAD</button>
+      </div>
+    </header>
+
+    <!-- TICKER & TELEMETRY RIBBON -->
+    <section class="ribbon">
+      <div id="ticker-pills" class="ticker-pills">
+        <!-- Populated dynamically -->
+      </div>
+
+      <div class="spot-block">
+        <div class="spot-label" id="active-display-name">MES 08/08 HOLY GRAIL LONG</div>
+        <div class="spot-row">
+          <span class="spot-price" id="spot-price">$100.55</span>
+          <span class="spot-change" id="spot-change">+0.00%</span>
+        </div>
+      </div>
+
+      <div class="kpi-strip">
+        <div class="kpi-box">
+          <span class="kpi-lbl">ADX / REGIME</span>
+          <span class="kpi-val cyan" id="kpi-regime">RANGE (14.2)</span>
+        </div>
+        <div class="kpi-box">
+          <span class="kpi-lbl">CHANNEL R²</span>
+          <span class="kpi-val" id="kpi-r2">0.91 DOWN</span>
+        </div>
+        <div class="kpi-box">
+          <span class="kpi-lbl">POSITION</span>
+          <span class="kpi-val yellow" id="kpi-pos">FLAT</span>
+        </div>
+        <div class="kpi-box">
+          <span class="kpi-lbl">LIVE TOTAL P&amp;L</span>
+          <span class="kpi-val green" id="kpi-pnl">+$0.00</span>
+        </div>
+      </div>
+
+      <div class="tf-group">
+        <button class="tf-btn active" data-tf="1m">1M</button>
+        <button class="tf-btn" data-tf="2m">2M</button>
+        <button class="tf-btn" data-tf="3m">3M</button>
+        <button class="tf-btn" data-tf="5m">5M</button>
+      </div>
+    </section>
+
+    <!-- PLAYBACK & ENGINE STEPPING BAR -->
+    <section class="playback-bar">
+      <div class="pb-controls">
+        <button id="btn-start" class="pb-btn" title="Start">⏮</button>
+        <button id="btn-prev" class="pb-btn" title="Previous Bar">◀</button>
+        <button id="btn-play" class="pb-btn pb-play" title="Play / Pause">▶ PLAY</button>
+        <button id="btn-next" class="pb-btn" title="Next Bar">▶</button>
+        <button id="btn-next-event" class="pb-btn pb-event" title="Jump to Next Engine Event">⚡ NEXT EVENT</button>
+        <button id="btn-end" class="pb-btn" title="End of Session">⏩</button>
+        <select id="speed-select" class="pb-select" title="Playback Speed">
+          <option value="800">0.8s / bar</option>
+          <option value="400" selected>0.4s / bar</option>
+          <option value="160">0.16s / bar</option>
+        </select>
+      </div>
+
+      <div class="pb-scrubber">
+        <span class="pb-time" id="pb-time-label">10:00 (Bar 0 / 54)</span>
+        <input id="bar-scrubber" type="range" min="2" max="54" value="37" />
+      </div>
+
+      <div class="pb-status-pill" id="pb-action-pill">SCANNING</div>
+
+      <div class="live-exec-group" id="live-exec-group">
+        <button id="btn-manual-buy" class="exec-btn exec-buy" title="Submit Paper Buy (1R)">BUY</button>
+        <button id="btn-manual-sell" class="exec-btn exec-sell" title="Submit Paper Sell (1R)">SELL</button>
+        <button id="btn-manual-flatten" class="exec-btn exec-flat" title="Flatten Open Alpaca Paper Position">FLATTEN</button>
+      </div>
+    </section>
+
+    <!-- MAIN WORKSPACE -->
+    <main id="workspace" class="workspace view-split">
+      <!-- LEFT: GEXWIRE TERMINAL (CHART + 3 BOTTOM GAUGES + RIGHT LEVELS IN FULL TERMINAL) -->
+      <section class="pane-terminal">
+        <div class="panel chart-panel">
+          <div class="panel-header">
+            <span class="panel-title">PRICE ACTION, CHANNEL &amp; QUAD ROTATION</span>
+            <div class="legend-row">
+              <span class="leg"><i style="background:#38bdf8"></i>Ch</span>
+              <span class="leg"><i style="background:#22d3ee"></i>20E/9,3</span>
+              <span class="leg"><i style="background:#f59e0b"></i>50E/40,4</span>
+              <span class="leg"><i style="background:#e879f9"></i>60,10</span>
+              <span class="leg"><i style="background:#f5c518"></i>Spot</span>
+            </div>
+          </div>
+          <div class="canvas-wrap">
+            <canvas id="main-chart-canvas"></canvas>
+          </div>
+        </div>
+
+        <!-- BOTTOM 3-CARD GEXWIRE GAUGE STRIP -->
+        <div class="bottom-gauges">
+          <div class="panel gauge-card">
+            <div class="panel-header">
+              <span class="panel-title">QUAD ROTATION BANDS (%D)</span>
+              <span class="mono-dim" id="quad-status-tag">NEUTRAL</span>
+            </div>
+            <div class="band-bars" id="quad-bars">
+              <!-- Populated live -->
+            </div>
+          </div>
+
+          <div class="panel gauge-card">
+            <div class="panel-header">
+              <span class="panel-title">KEY STRUCTURAL LEVELS</span>
+              <span class="mono-dim" id="levels-bias-tag">HPS ZONES</span>
+            </div>
+            <div class="levels-list" id="levels-list">
+              <!-- Populated live -->
+            </div>
+          </div>
+
+          <div class="panel gauge-card">
+            <div class="panel-header">
+              <span class="panel-title">LIVE P&amp;L &amp; EXECUTION LOG</span>
+              <span class="mono-dim" id="pnl-mini-tag">1R = $250</span>
+            </div>
+            <div class="pnl-mini-wrap">
+              <canvas id="pnl-spark-canvas"></canvas>
+            </div>
+            <div class="mini-events" id="mini-events"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- RIGHT: UNREAL-STYLE ANIMATED BEHAVIOR TREE STEP ENGINE -->
+      <section class="pane-engine">
+        <div class="panel bt-panel">
+          <div class="panel-header">
+            <span class="panel-title">⚡ LIVE BEHAVIOR TREE STEP ENGINE <span class="hint-txt">(Click any node to inspect)</span></span>
+            <span class="bt-tick-badge" id="bt-tick-badge">TICK 37 • 10:37</span>
+          </div>
+
+          <div class="bt-canvas-wrap" id="bt-canvas-wrap">
+            <!-- Animated SVG Edges (dynamically sized to exact pixel container) -->
+            <svg id="bt-svg" class="bt-svg">
+              <defs>
+                <filter id="glow-cyan" x="-30%" y="-30%" width="160%" height="160%">
+                  <feGaussianBlur stdDeviation="3" result="blur" />
+                  <feMerge>
+                    <feMergeNode in="blur" />
+                    <feMergeNode in="SourceGraphic" />
+                  </feMerge>
+                </filter>
+                <marker id="arrow-dim" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                  <path d="M 0 1 L 10 5 L 0 9 z" fill="#475569" />
+                </marker>
+                <marker id="arrow-active" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                  <path d="M 0 1 L 10 5 L 0 9 z" fill="#22d3ee" />
+                </marker>
+              </defs>
+              <g id="bt-edges-layer"></g>
+            </svg>
+
+            <!-- Interactive HTML Nodes positioned over the SVG -->
+            <div id="bt-nodes-layer" class="bt-nodes-layer"></div>
+          </div>
+
+          <!-- CLICKABLE NODE INSPECTOR PANEL -->
+          <div class="inspector-panel" id="inspector-panel">
+            <div class="inspector-header">
+              <div class="inspector-title-wrap">
+                <span class="insp-badge" id="insp-status">ACTIVE</span>
+                <span class="insp-title" id="insp-title">Select any node above to inspect its live rule &amp; values</span>
+              </div>
+              <span class="insp-type" id="insp-role">BEHAVIOR NODE</span>
+            </div>
+            <div class="inspector-body">
+              <p class="insp-why" id="insp-why">Click any node in the Behavior Tree to see the exact mathematical condition evaluated on the current bar, its live indicator readings, and why this branch executed or was skipped.</p>
+              <div class="insp-metrics" id="insp-metrics"></div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- HISTORIC BACKTEST & EXECUTED TRADES REVIEW VIEW -->
+      <section class="pane-history" id="pane-history">
+        <div class="hist-controls panel">
+          <div class="hist-bar">
+            <div class="hist-group">
+              <span class="hist-lbl">SAVED LOGS:</span>
+              <select id="hist-file-select" class="hist-select"></select>
+              <button id="hist-load-file-btn" class="pb-btn">LOAD LOG</button>
+            </div>
+            <div class="hist-sep"></div>
+            <div class="hist-group">
+              <span class="hist-lbl">NEW BACKTEST:</span>
+              <select id="hist-days-select" class="hist-select" style="width:92px">
+                <option value="5" selected>5 Days</option>
+                <option value="10">10 Days</option>
+                <option value="15">15 Days</option>
+              </select>
+              <input id="hist-tickers-input" class="hist-input" type="text" placeholder="Blank = News Tickers (or NVDA,TSLA,AAPL)" />
+              <button id="hist-run-btn" class="pb-btn pb-play">▶ RUN BACKTEST</button>
+            </div>
+            <span id="hist-run-status" class="mono-dim">Select a saved log or run a new backtest</span>
+          </div>
+        </div>
+
+        <div class="hist-top-grid">
+          <div class="panel hist-kpis-panel">
+            <div class="panel-header">
+              <span class="panel-title">BACKTEST PERFORMANCE SUMMARY</span>
+              <span class="mono-dim" id="hist-source-tag">—</span>
+            </div>
+            <div class="hist-kpi-grid" id="hist-kpi-grid">
+              <div class="hk-box"><span>TRADES</span><b id="hk-trades">0</b></div>
+              <div class="hk-box"><span>WIN RATE</span><b id="hk-wr">0.0%</b></div>
+              <div class="hk-box"><span>PROFIT FACTOR</span><b id="hk-pf">0.00</b></div>
+              <div class="hk-box"><span>AVG R</span><b id="hk-avgr">+0.00R</b></div>
+              <div class="hk-box"><span>NET P&amp;L</span><b id="hk-pnl">$0.00</b></div>
+              <div class="hk-box"><span>MAX DD</span><b id="hk-dd">0.00%</b></div>
+            </div>
+          </div>
+
+          <div class="panel hist-eq-panel">
+            <div class="panel-header">
+              <span class="panel-title">CUMULATIVE TRADE EQUITY CURVE ($)</span>
+              <span class="mono-dim">Click any trade below to replay it on the chart &amp; Behavior Tree</span>
+            </div>
+            <div class="hist-eq-wrap"><canvas id="hist-equity-canvas"></canvas></div>
+          </div>
+        </div>
+
+        <div class="panel hist-table-panel">
+          <div class="panel-header">
+            <div class="hist-filter-row">
+              <span class="panel-title">EXECUTED TRADES REVIEW</span>
+              <div class="hist-pills">
+                <button class="hf-btn active" data-filter="ALL">ALL</button>
+                <button class="hf-btn" data-filter="WINS">WINS</button>
+                <button class="hf-btn" data-filter="LOSSES">LOSSES</button>
+                <button class="hf-btn" data-filter="LONG">LONG</button>
+                <button class="hf-btn" data-filter="SHORT">SHORT</button>
+              </div>
+              <input id="hist-search-ticker" class="hist-search" type="text" placeholder="Filter ticker / setup..." />
+            </div>
+            <span class="mono-dim" id="hist-count-tag">0 trades shown</span>
+          </div>
+          <div class="hist-table-wrap">
+            <table class="hist-table">
+              <thead>
+                <tr>
+                  <th>DATE</th>
+                  <th>TICKER</th>
+                  <th>TF</th>
+                  <th>SETUP / STRATEGY</th>
+                  <th>SIDE</th>
+                  <th>IN</th>
+                  <th>OUT</th>
+                  <th>ENTRY</th>
+                  <th>EXIT</th>
+                  <th>R-MULT</th>
+                  <th>NET P&amp;L</th>
+                  <th>EXIT REASON</th>
+                  <th>INSPECT</th>
+                </tr>
+              </thead>
+              <tbody id="hist-trades-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- TICKER INTEL: NEWS & FUNDAMENTALS VIEW -->
+      <section class="pane-intel" id="pane-intel">
+        <div class="intel-left">
+          <div class="panel intel-profile-panel">
+            <div class="panel-header">
+              <span class="panel-title">COMPANY PROFILE &amp; OVERVIEW</span>
+              <span class="mono-dim" id="intel-source-badge">—</span>
+            </div>
+            <div class="intel-profile-body">
+              <div class="intel-title-row">
+                <h2 id="intel-company-name">Loading ticker intel...</h2>
+                <span class="intel-meta-pill" id="intel-sector-pill">—</span>
+              </div>
+              <p class="intel-summary" id="intel-summary">Select any ticker to inspect live fundamentals, analyst consensus, and recent news catalysts.</p>
+            </div>
+          </div>
+
+          <div class="panel intel-fund-panel">
+            <div class="panel-header">
+              <span class="panel-title">FUNDAMENTALS &amp; VALUATION METRICS</span>
+              <span class="mono-dim" id="intel-ticker-tag">—</span>
+            </div>
+            <div class="intel-fund-grid" id="intel-fund-grid"></div>
+          </div>
+        </div>
+
+        <div class="panel intel-news-panel">
+          <div class="panel-header">
+            <span class="panel-title">RECENT NEWS &amp; CATALYST FEED</span>
+            <span class="mono-dim" id="intel-news-count">0 articles</span>
+          </div>
+          <div class="intel-news-list" id="intel-news-list"></div>
+        </div>
+      </section>
+    </main>
+
+    <!-- FOOTER BAR -->
+    <footer class="footerbar">
+      <div class="footer-left">
+        <span class="foot-tag active">&gt;_ G TERMINAL</span>
+        <span class="foot-tag" id="footer-strategy-tag">KURISKO QUAD</span>
+        <span class="foot-sep">|</span>
+        <span class="foot-stat" id="footer-catalyst">CATALYST: POSITIVE</span>
+        <span class="foot-sep">|</span>
+        <span class="foot-stat" id="headline-ticker"></span>
+      </div>
+      <div class="footer-right">
+        <span class="foot-stat" id="footer-paper-acct">PAPER ACCT: CONNECTING...</span>
+        <span class="foot-sep">|</span>
+        <span class="foot-stat" id="footer-closed">CLOSED: 0</span>
+        <span class="foot-sep">|</span>
+        <span class="foot-stat" id="footer-clock">BAR 0 / 54</span>
+      </div>
+    </footer>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

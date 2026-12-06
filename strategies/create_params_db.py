@@ -126,6 +126,17 @@ SEED_ROWS = [
     ("MultiTFKeyLevels", "MIN_RISK_REWARD",     "1.5",   "float", "Minimum acceptable R:R ratio"),
     ("MultiTFKeyLevels", "RECALC_ITERATIONS",   "3",     "int",   "Recalculate levels every N iterations (×5min)"),
     ("MultiTFKeyLevels", "FIB_SR_PROXIMITY",    "0.02",  "float", "Fib/S-R overlap suppression radius (2 %)"),
+
+    # ── InteligentInvestor_L1 (Benjamin Graham L1 Strategy) ───────────────────
+    ("InteligentInvestor_L1", "ETF_LEVEL",              "1",     "int",   "Master ETF Tier (1 = Boomer Haven)"),
+    ("InteligentInvestor_L1", "YIELD_AAA",              "0.045", "float", "Moody's AAA / 10-Yr Treasury yield hurdle"),
+    ("InteligentInvestor_L1", "MACRO_DRIFT_TOLERANCE",  "0.05",  "float", "Monthly equity/bond macro tolerance band (5%)"),
+    ("InteligentInvestor_L1", "MAX_SECTOR_WEIGHT",      "0.20",  "float", "Hard cap on any single GICS/SIC sector weight"),
+    ("InteligentInvestor_L1", "TARGET_HOLDING_COUNT",   "20",    "int",   "Target number of individual stock holdings"),
+    ("InteligentInvestor_L1", "DEFENSIVE_TARGET_WEIGHT","0.05",  "float", "Target weight per defensive compounder (5%)"),
+    ("InteligentInvestor_L1", "ENTERPRISING_TARGET_WEIGHT","0.04","float","Target weight per enterprising stock (4%)"),
+    ("InteligentInvestor_L1", "NET_NET_TARGET_WEIGHT",  "0.033", "float", "Target weight per deep value net-net (3.3%)"),
+    ("InteligentInvestor_L1", "MAX_ADV_PCT",            "0.05",  "float", "Max fraction of 20-day Average Daily Volume"),
 ]
 
 

@@ -10,6 +10,9 @@ The system is organized into four complementary layers:
 
 ```
 strategies/
+├── intelligent_investor.py       # Benjamin Graham Lumibot Strategy (Level 1 ETF Only)
+├── intelligent_investor_engine.py# Standalone SEC XBRL Engine & Two-Clock State Machine
+├── INTELLIGENT_INVESTOR_README.md# Full architecture & mathematical documentation
 ├── base_key_levels_strategy.py   # Abstract Base Class (Template Method pattern, Lumibot integration)
 ├── multi_tf_strategy.py          # Concrete Multi-Timeframe S/R + Fibonacci Trading Strategy (v2)
 ├── strat_baseplate.py            # Baseplate/Template strategy with VIX volume filter & GTD orders
@@ -126,3 +129,21 @@ Timeframe: Daily candles (`sleeptime = "1D"`). Uses ATR(14) for volatility-adjus
 - **`OpeningGap` (`strat_baseplate.py`)**: Canonical reference template implementing premarket volume threshold filters based on the CBOE Volatility Index ($VIX). Implements 6-day Good-Till-Date (GTD) order expiration logic.
 - **`PlottableStrategyMixin` (`plot_mixin.py`)**: Mixin providing a clean contract (`get_plot_spec()`) that decouples strategy code from charting libraries, outputting standalone interactive HTML charts via Plotly.
 - **`TradeTracker` & `Trade` (`trade_tracker.py`)**: Comprehensive trade tracking ledger recording entry/exit prices, timestamps, PnL, PnL percentage, durations, winning streaks, and Sharpe/drawdown metrics.
+
+
+---
+
+## 5. Benjamin Graham Intelligent Investor Strategy (Level 1 ETF Only)
+
+See full documentation in [**`INTELLIGENT_INVESTOR_README.md`**](file:///e:/repos/gotti-visualize/strategies/INTELLIGENT_INVESTOR_README.md).
+
+- **Strategy Class**: `IntelligentInvestorStrategy` (alias `InteligentInvestor`) in [`intelligent_investor.py`](file:///e:/repos/gotti-visualize/strategies/intelligent_investor.py)
+- **Engine Module**: [`intelligent_investor_engine.py`](file:///e:/repos/gotti-visualize/strategies/intelligent_investor_engine.py)
+- **Target Vault**: Strictly Level 1 (`Boomer Haven ETF`, Account Level 1).
+- **Core Pillars**:
+  - Point-in-Time SEC EDGAR XBRL fact extraction at `acceptanceDateTime`.
+  - Module 1: Macro Margin of Safety ($S_{\text{macro}}$) & 5-Factor Bubble Warning Score ($B_{\text{score}}$) with dynamic 25% / 50% / 75% equity-bond target weights (remainder in Treasury ETF `SHY` with monthly 5% drift tolerance).
+  - Module 2: Three Stock-Selection Engines (Chapter 14 Defensive, Chapter 15 Enterprising, Chapter 15 Net-Net).
+  - Module 3: Bond-Adjusted Intrinsic Value $V$ (growth rate $g \le 7\%$, 35% MoS) & Penn Central Forensic Accounting Vetoes.
+  - 6 Sector Routing Archetypes (Classic Industrials, Tech/SaaS, Utilities, Banks, REITs, Energy).
+  - Two-Clock Execution State Machine: 3-day post-filing settlement delay, 8-K shock freeze, 3-tranche limit scale-in (40/30/30), Form 4 insider acceleration override, and systematic exits.

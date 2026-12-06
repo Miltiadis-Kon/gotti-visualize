@@ -16,6 +16,18 @@ from strategies.smc_bias_model import SMCIntradayBiasStrategy, SMCBiasModelStrat
 from strategies.market_reactor import MarketReactorStrategy
 from strategies.news_mtf_key_levels import NewsMTFKeyLevelsStrategy
 from strategies.news_liquidity_sweep import NewsLiquiditySweepStrategy
+from strategies.signal_therory import (
+    EPFFTScalpStrategy,
+    KalmanInnovationScalpStrategy,
+    DetrendedFFTCycleStrategy,
+    SNRRegimeFilterStrategy,
+    WaveletDWTTrendStrategy,
+    SavGolHPTrendStrategy,
+    SavGolTrendStrategy,
+    HPTrendStrategy,
+    MacroXCorrLeadLagStrategy,
+    MacroXCorrSwingStrategy,
+)
 from strategies.risk_management import (
     optimize_sl_tp,
     calculate_atr,
@@ -38,6 +50,17 @@ __all__ = [
     'MarketReactorStrategy',
     'NewsMTFKeyLevelsStrategy',
     'NewsLiquiditySweepStrategy',
+    'EPFFTScalpStrategy',
+    'KalmanInnovationScalpStrategy',
+    'DetrendedFFTCycleStrategy',
+    'SNRRegimeFilterStrategy',
+    'WaveletDWTTrendStrategy',
+    'SavGolHPTrendStrategy',
+    'SavGolTrendStrategy',
+    'HPTrendStrategy',
+    'MacroXCorrLeadLagStrategy',
+    'MacroXCorrSwingStrategy',
+    'signal_therory',
     'optimize_sl_tp',
     'calculate_atr',
     'calculate_trailing_stop',

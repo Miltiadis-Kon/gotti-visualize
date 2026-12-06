@@ -68,6 +68,18 @@ from strategies.swing.retrace_long import RetraceLongSwing
 from strategies.swing.retrace_short import RetraceShortSwing
 from strategies.swing.rsi_setup import RSISetupSwing
 from strategies.multi_tf_strategy import MultiTimeframeKeyLevelsStrategy
+from strategies.intelligent_investor import IntelligentInvestorStrategy, InteligentInvestor
+from strategies.signal_therory import (
+    EPFFTScalpStrategy,
+    KalmanInnovationScalpStrategy,
+    DetrendedFFTCycleStrategy,
+    SNRRegimeFilterStrategy,
+    WaveletDWTTrendStrategy,
+    SavGolTrendStrategy,
+    HPTrendStrategy,
+    MacroXCorrLeadLagStrategy,
+    MacroXCorrSwingStrategy,
+)
 
 # ── Constants ─────────────────────────────────────────────────────────────────
 REPO_ROOT = Path(__file__).parent
@@ -149,6 +161,90 @@ STRATEGY_REGISTRY = {
         "description": "Combines multi-resolution S/R key levels (1D, 4H, 15m) with Fibonacci retracements "
                        "on 5-minute RTH candles. Fast in-memory multi-timeframe resampling, ATR-buffered "
                        "bracket orders, and R:R >= 1.5 trade execution.",
+    },
+    "Intelligent Investor (L1 ETF Graham Engine)": {
+        "cls": IntelligentInvestorStrategy,
+        "timeframe": "1 day",
+        "datasource": "yahoo",
+        "rth_only": False,
+        "description": "Benjamin Graham's systematic SEC XBRL strategy codified strictly for Level 1 Boomer Haven ETF. "
+                       "Features Point-in-Time financial statements, 6 sector routing archetypes, "
+                       "Penn Central forensic accounting vetoes, 3-tranche scale-in (40/30/30), "
+                       "valuation convergence exits, and dynamic 25/50/75 macro equity-bond allocation.",
+    },
+    "Signal Theory 1: EPFFT Sliding Window Scalper (5-Min)": {
+        "cls": EPFFTScalpStrategy,
+        "timeframe": "5 min",
+        "datasource": "mysql",
+        "rth_only": True,
+        "description": "Causal End-Point Fast Fourier Transform (EPFFT) sliding window with Hamming taper "
+                       "and frequency-domain noise thresholding. Enters long on local trough upward reversals "
+                       "and exits on fixed tick/ATR targets or EPFFT curve rollover.",
+    },
+    "Signal Theory 2: Kalman Filter Innovation Scalper (5-Min)": {
+        "cls": KalmanInnovationScalpStrategy,
+        "timeframe": "5 min",
+        "datasource": "mysql",
+        "rth_only": True,
+        "description": "Recursive state-space Kalman estimator tracking hidden equilibrium price. "
+                       "Fades +-2 SD microstructure spikes in the Kalman innovation (residual) and exits on snapback.",
+    },
+    "Signal Theory 3: Detrended FFT Dominant Cycle (1H Swing)": {
+        "cls": DetrendedFFTCycleStrategy,
+        "timeframe": "5 min",
+        "datasource": "mysql",
+        "rth_only": True,
+        "description": "Linearly detrends rolling 1H windows, isolates top-3 dominant FFT harmonics via IFFT, "
+                       "enters long when the cyclical wave turns up from negative territory above baseline SMA, "
+                       "and holds for half a cycle or until wave peak.",
+    },
+    "Signal Theory 4: SNR Regime Filter (4H Swing)": {
+        "cls": SNRRegimeFilterStrategy,
+        "timeframe": "5 min",
+        "datasource": "mysql",
+        "rth_only": True,
+        "description": "Rolling Signal-to-Noise Ratio (SNR) smoothed with SMA to filter low-SNR range chop. "
+                       "Enters in the direction of momentum when SNR crosses above its SMA and exits when SNR drops below.",
+    },
+    "Signal Theory 5: Wavelet Multi-Resolution DWT (Daily)": {
+        "cls": WaveletDWTTrendStrategy,
+        "timeframe": "1 day",
+        "datasource": "yahoo",
+        "rth_only": False,
+        "description": "Causal Daubechies-4 Discrete Wavelet Transform (DWT) applying universal MAD soft thresholding "
+                       "to high-frequency detail bands while riding the low-frequency approximation curve.",
+    },
+    "Signal Theory 6a: Savitzky-Golay Causal Trend (Weekly)": {
+        "cls": SavGolTrendStrategy,
+        "timeframe": "1 day",
+        "datasource": "yahoo",
+        "rth_only": False,
+        "description": "Causal rolling polynomial least-squares Savitzky-Golay trend filter on weekly closes. "
+                       "Stays invested while the analytical 1st derivative remains positive.",
+    },
+    "Signal Theory 6b: Hodrick-Prescott Causal Trend (Weekly)": {
+        "cls": HPTrendStrategy,
+        "timeframe": "1 day",
+        "datasource": "yahoo",
+        "rth_only": False,
+        "description": "One-sided causal Hodrick-Prescott secular trend separator (lambda=1600) on weekly closes. "
+                       "Stays invested while the secular trend slope remains positive.",
+    },
+    "Signal Theory 7a: Macro Lead-Lag Cross-Correlation (5-Min Scalp)": {
+        "cls": MacroXCorrLeadLagStrategy,
+        "timeframe": "5 min",
+        "datasource": "mysql",
+        "rth_only": True,
+        "description": "Causal rolling Pearson cross-correlation between Risk-On Macro (0.7*Z_NASDAQ - 0.3*Z_VXN) "
+                       "and stock returns across lags 0..4, gated by Fisher-Z (99% conf) and 3-bar lag stability.",
+    },
+    "Signal Theory 7b: Macro Lead-Lag Cross-Correlation (1H Swing)": {
+        "cls": MacroXCorrSwingStrategy,
+        "timeframe": "5 min",
+        "datasource": "mysql",
+        "rth_only": True,
+        "description": "1-Hour Swing Macro Lead-Lag Cross-Correlation (window=40, max_lag=3, corr>=0.60, "
+                       "Fisher-Z > 2.58) holding for optimal propagation lag tau* with 1.5x ATR volatility stop.",
     },
 }
 

@@ -146,13 +146,50 @@ class RealTimeSignalObserver:
         asyncio.set_event_loop(loop)
         loop.run_until_complete(self._ws_listener_task())
 
+    @staticmethod
+    def _is_row_historical(row: Dict[str, Any]) -> bool:
+        """Return True if a MySQL signals row is tagged as historical/buffered."""
+        if not row:
+            return False
+        raw_sent = row.get("sentiment")
+        if isinstance(raw_sent, str):
+            try:
+                raw_sent = json.loads(raw_sent)
+            except Exception:
+                raw_sent = {}
+        if isinstance(raw_sent, dict) and raw_sent.get("is_historical"):
+            return True
+        return False
+
+    def _ws_auth_headers(self) -> Dict[str, str]:
+        token = (
+            os.getenv("INTERNAL_SERVICE_TOKEN")
+            or os.getenv("SA_API_KEY")
+            or os.getenv("LOCAL_API_KEY")
+            or os.getenv("API_SECRET")
+            or ""
+        ).strip()
+        return {"X-API-Key": token} if token else {}
+
     async def _ws_listener_task(self):
         """Connects to stock-alchemist WebSocket and auto-reconnects on disconnect."""
         backoff = 1.0
         while self.running:
             try:
                 logger.info(f"[WebSocket Observer] Connecting to {self.ws_url}...")
-                async with websockets.connect(self.ws_url, open_timeout=5, ping_interval=20, ping_timeout=10) as ws:
+                headers = self._ws_auth_headers()
+                connect_kwargs: Dict[str, Any] = {
+                    "open_timeout": 5,
+                    "ping_interval": 20,
+                    "ping_timeout": 10,
+                }
+                if headers:
+                    connect_kwargs["additional_headers"] = headers
+                target_url = self.ws_url
+                token = (headers.get("X-API-Key") or "").strip()
+                if token and "?" not in target_url:
+                    target_url = f"{target_url}?api_key={token}"
+                async with websockets.connect(target_url, **connect_kwargs) as ws:
                     logger.info(f"[WebSocket Observer] Connected to live signal stream at {self.ws_url}!")
                     backoff = 1.0
 
@@ -174,6 +211,12 @@ class RealTimeSignalObserver:
             if raw_message == "pong":
                 return
             data = json.loads(raw_message)
+            sent_payload = data.get("sentiment") if isinstance(data, dict) else None
+            if (isinstance(data, dict) and data.get("is_historical")) or (
+                isinstance(sent_payload, dict) and sent_payload.get("is_historical")
+            ):
+                logger.info("[WebSocket Observer] Ignoring historical signal broadcast.")
+                return
             ticker = data.get("ticker", "").strip().upper()
             if not ticker:
                 return
@@ -202,7 +245,7 @@ class RealTimeSignalObserver:
             time.sleep(self.db_poll_interval_sec)
 
     def _check_for_new_db_signals(self):
-        """Queries for any signals created after `_latest_created_at`."""
+        """Queries for any live (non-historical) signals created after `_latest_created_at`."""
         if not self._latest_created_at:
             return
 
@@ -226,6 +269,7 @@ class RealTimeSignalObserver:
             LEFT JOIN fundamental_analysis fa 
                 ON s.fundamental_analysis_key = fa.entry_key
             WHERE s.created_at > %s
+              AND COALESCE(JSON_EXTRACT(s.sentiment, '$.is_historical'), false) != true
             ORDER BY s.created_at ASC;
             """
             cursor.execute(query, (self._latest_created_at,))
@@ -238,6 +282,11 @@ class RealTimeSignalObserver:
 
                 sig_id = str(row.get("signal_id", ""))
                 if sig_id in self.processed_ids:
+                    continue
+
+                if self._is_row_historical(row):
+                    self.processed_ids.add(sig_id)
+                    logger.info(f"[DB Observer] Skipping historical signal {sig_id} ({row.get('ticker')}) — DB-only.")
                     continue
 
                 fa_data = None
@@ -263,7 +312,7 @@ class RealTimeSignalObserver:
                 conn.close()
 
     def _query_latest_signal_for_ticker(self, ticker: str) -> Optional[ReactorSignal]:
-        """Queries the latest signal and fundamental row for a ticker."""
+        """Queries the latest live (non-historical) signal and fundamental row for a ticker."""
         conn = None
         cursor = None
         try:
@@ -283,12 +332,13 @@ class RealTimeSignalObserver:
             LEFT JOIN fundamental_analysis fa 
                 ON s.fundamental_analysis_key = fa.entry_key
             WHERE s.ticker = %s
+              AND COALESCE(JSON_EXTRACT(s.sentiment, '$.is_historical'), false) != true
             ORDER BY s.created_at DESC
             LIMIT 1;
             """
             cursor.execute(query, (ticker,))
             row = cursor.fetchone()
-            if not row:
+            if not row or self._is_row_historical(row):
                 return None
 
             fa_data = None

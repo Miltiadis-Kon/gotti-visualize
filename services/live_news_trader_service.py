@@ -74,6 +74,21 @@ from strategies.institutional_v_recovery import (
     ZedInstitutionalStrategy,
     ZedNoVwapStrategy,
 )
+from strategies.intelligent_investor_engine import (
+    SectorArchetype,
+    SubStrategyBucket,
+    MacroRegime,
+    MacroState,
+    SectorRouter,
+    MacroRegimeFilter,
+    GrahamScreeningEngine,
+    IntelligentInvestorStateMachine,
+    SecEdgarPointInTimeAdapter,
+    KingOfTheHillScore,
+    SectorSlotState,
+    KingOfTheHillScorer,
+    KingOfTheHillSlotStateMachine,
+)
 
 # Configure logging
 LOG_DIR = os.path.join(BASE_DIR, "logs")
@@ -182,6 +197,35 @@ class LiveNewsTraderService:
         self.l1_dca_executed_date: Optional[date] = None
         self.last_subaccount_sync_time: float = 0.0
 
+        # Level 1 Intelligent Investor (Benjamin Graham Engine for Boomer Haven ETF)
+        self.l1_state_machine = IntelligentInvestorStateMachine(
+            target_holding_count=20,
+            max_sector_weight=0.20,
+        )
+        self.l1_macro_filter = MacroRegimeFilter(default_yield_aaa=0.045)
+        self.l1_koth_machine = KingOfTheHillSlotStateMachine(
+            target_slot_weight=1.0 / 12.0,
+            hysteresis_hurdle=5.0,
+            drift_lower_bound=0.0667,
+            drift_upper_bound=0.1000,
+        )
+        self.l1_koth_machine.initialize_day_0()
+        self.l1_universe = [
+            # Day-0 Sector 1-6 Holdings & Standbys
+            "LEN", "MDLZ", "BTI", "MU", "REGN", "CTSH",
+            "CMCSA", "ES", "VZ", "CI", "BRK.B", "PYPL",
+            "DOC", "O", "VICI", "CVX", "LYB", "ET",
+            # Additional Conservative Blue Chips
+            "KO", "PG", "PEP", "JNJ", "PFE", "MRK", "MSFT", "AAPL",
+            "CAT", "DE", "HON", "MMM", "UNP", "WMT", "COST", "HD",
+            "MCD", "JPM", "BAC", "NEE", "DUK", "SO", "XOM", "CVX",
+            "PLD", "O", "SPG",
+        ]
+        self.l1_bond_symbol = "SHY"
+        self.l1_last_rebalance_month: Optional[int] = None
+        self.l1_last_macro_state: Optional[MacroState] = None
+        self.l1_last_evaluation_date: Optional[date] = None
+
         # Legacy pointers mapped to L3 for backward compatibility
         self.broker: Optional[Alpaca] = None
         self.trading_client: Optional[TradingClient] = None
@@ -190,9 +234,11 @@ class LiveNewsTraderService:
         self.portfolio_value: float = initial_portfolio
         self.buying_power: float = initial_portfolio
 
-        # Telegram reporting (@gotti_trades_bot)
-        self.telegram_token = os.getenv("TELEGRAM_TRADES_BOT_TOKEN", "9051838449:AAF6qwEyBlMeVqA6Yy-fg6gDOoD8JZJDIHQ")
-        self.telegram_chat_id = os.getenv("TELEGRAM_TRADES_CHAT_ID", os.getenv("TELEGRAM_SIGNALS_CHAT_ID", "8139983484"))
+        # Telegram reporting (@gotti_trades_bot) — strictly from environment variables
+        self.telegram_token = os.getenv("TELEGRAM_TRADES_BOT_TOKEN", "").strip()
+        self.telegram_chat_id = (
+            os.getenv("TELEGRAM_TRADES_CHAT_ID") or os.getenv("TELEGRAM_SIGNALS_CHAT_ID") or ""
+        ).strip()
 
         # State tracking & Premarket Queue
         self.processed_signal_ids: Set[str] = set()
@@ -542,7 +588,10 @@ class LiveNewsTraderService:
                     "portfolio_value": ctx.portfolio_value,
                     "cash": ctx.cash,
                     "buying_power": ctx.buying_power,
-                    "positions_count": len(ctx.active_positions),
+                    "positions_count": sum(
+                        1 for p in self.active_positions.values()
+                        if p.get("etf_level") == lvl
+                    ),
                 }
                 for lvl, ctx in self.etf_accounts.items()
             },
@@ -642,6 +691,7 @@ class LiveNewsTraderService:
             LEFT JOIN fundamental_analysis fa 
                 ON s.fundamental_analysis_key = fa.entry_key
             WHERE s.created_at >= NOW() - INTERVAL 24 HOUR
+              AND COALESCE(JSON_EXTRACT(s.sentiment, '$.is_historical'), false) != true
             ORDER BY s.created_at ASC;
             """
             cursor.execute(query)
@@ -650,6 +700,17 @@ class LiveNewsTraderService:
             for row in rows:
                 sig_id = str(row.get("signal_id", ""))
                 if not sig_id or sig_id in self.processed_signal_ids:
+                    continue
+
+                raw_sent = row.get("sentiment")
+                if isinstance(raw_sent, str):
+                    try:
+                        raw_sent = json.loads(raw_sent)
+                    except Exception:
+                        raw_sent = {}
+                if isinstance(raw_sent, dict) and raw_sent.get("is_historical"):
+                    self.processed_signal_ids.add(sig_id)
+                    logger.info(f"[Live Poller] Skipping historical signal {sig_id} ({row.get('ticker')}) — DB-only.")
                     continue
 
                 fa_data = None
@@ -809,8 +870,8 @@ class LiveNewsTraderService:
         # Update portfolio value & buying power across all ETF tiers
         self._update_account_balances()
 
-        # Strategy Engine -1: Level 1 Boomer Haven Index DCA (Daily 1% QQQ & SPY)
-        self._evaluate_l1_index_dca(now_est)
+        # Strategy Engine -1: Level 1 Boomer Haven Systematic Intelligent Investor (Graham SEC Strategy)
+        self._evaluate_l1_intelligent_investor(now_est)
 
         # Periodic subaccounts sync every 60 seconds
         if time.time() - getattr(self, "last_subaccount_sync_time", 0) > 60:
@@ -1023,6 +1084,309 @@ class LiveNewsTraderService:
                 )
                 self.premarket_catalyst_queue.pop(ticker, None)
 
+
+    def _evaluate_l1_intelligent_investor(self, now_est: datetime):
+        """
+        Executes Level 1 Boomer Haven ETF Systematic Graham Intelligent Investor Strategy:
+        1. Macro Margin of Safety Regime & Treasury Bond Allocation (25/50/75 target weights).
+        2. Systematic Exits for active L1 positions (Valuation convergence, Fundamental deterioration, Time stop).
+        3. Candidate Screening & 3-Tranche Scale-In entries (40% at 35% MoS, 30% at 42.5% MoS, 30% at 50% MoS).
+        4. Strict sector weight caps (max 20%) and liquidity guardrail (<= 5% 20d ADDV).
+        """
+        cur_time = now_est.time()
+        # Regular trading hours execution (09:35 - 15:50 EST)
+        if cur_time < dtime(9, 35) or cur_time > dtime(15, 50):
+            return
+
+        l1 = self.etf_accounts.get(1)
+        if not l1 or not l1.trading_client:
+            return
+
+        today = now_est.date()
+        pv = l1.portfolio_value
+        if pv <= 0:
+            return
+
+        # ── 1. MACRO REGIME & TREASURY ALLOCATION (Monthly 5% Drift Tolerance) ──
+        spy_px = self.get_realtime_price("SPY") or 500.0
+        if not self.l1_last_macro_state or self.l1_last_rebalance_month != today.month:
+            sp500_pe = 24.5
+            sp500_eps_3yr = spy_px / sp500_pe
+            self.l1_last_macro_state = self.l1_macro_filter.evaluate_macro_regime(
+                sp500_price=spy_px,
+                sp500_eps_3yr_avg=sp500_eps_3yr,
+                sp500_5yr_high=spy_px * 1.02,
+                sp500_pe=sp500_pe,
+                sp500_dividend_yield=0.014,
+                margin_debt_yoy_growth=0.12,
+                trailing_6m_ipo_count=45,
+                ipo_5yr_75th_pct=60,
+                pct_ipos_negative_ttm_eps=0.52,
+                yield_aaa=0.045,
+                as_of_date=today.isoformat(),
+            )
+
+            # Check macro bond weight
+            target_bond_weight = self.l1_last_macro_state.target_bond_weight
+            shy_px = self.get_realtime_price(self.l1_bond_symbol) or 82.50
+
+            # Current bond holding value
+            current_bond_val = 0.0
+            for pos_key, pos_data in self.active_positions.items():
+                if pos_data.get("etf_level") == 1 and pos_data.get("ticker") == self.l1_bond_symbol:
+                    current_bond_val = pos_data.get("quantity", 0) * shy_px
+
+            current_bond_weight = current_bond_val / pv
+            drift = abs(current_bond_weight - target_bond_weight)
+
+            if drift > 0.05:
+                target_bond_dollar = pv * target_bond_weight
+                diff_dollar = target_bond_dollar - current_bond_val
+                shares_diff = int(diff_dollar / shy_px)
+
+                if shares_diff > 0:
+                    logger.info(f"[L1 MACRO ALLOCATION] Buying {shares_diff} shares of {self.l1_bond_symbol} to hit target bond weight {target_bond_weight:.0%}")
+                    if not self.dry_run and l1.trading_client:
+                        try:
+                            req = MarketOrderRequest(
+                                symbol=self.l1_bond_symbol,
+                                qty=shares_diff,
+                                side=OrderSide.BUY,
+                                time_in_force=TimeInForce.DAY,
+                            )
+                            l1.trading_client.submit_order(req)
+                        except Exception as e:
+                            logger.error(f"[L1 Bond Order Error]: {e}")
+                    self._notify_l1_graham_executed(
+                        ticker=self.l1_bond_symbol,
+                        side="BUY",
+                        qty=shares_diff,
+                        price=shy_px,
+                        notional=round(shares_diff * shy_px, 2),
+                        reason=f"Monthly Macro Allocation to {target_bond_weight:.0%} Bonds (S_macro: {self.l1_last_macro_state.spread_macro:.2%})",
+                    )
+            self.l1_last_rebalance_month = today.month
+
+        # ── 1B. KING-OF-THE-HILL L1 TOP-2 ROTATION (Boomer Haven ETF) ─────────
+        # 1. Daily Market Mark (Check Full Valuation Exit: Price >= 1.05 * V_locked)
+        koth_prices = {tk: (self.get_realtime_price(tk) or 100.0) for tk in self.l1_koth_machine.get_all_active_tickers()}
+        re_mark_sigs = self.l1_koth_machine.re_mark_all(koth_prices)
+        for sig in re_mark_sigs:
+            ticker = sig["ticker"]
+            promoted = sig["promoted_ticker"]
+            px = sig["price"]
+            logger.info(f"[L1 KOTH DAILY MARK] Full Valuation Exit on {ticker} @ ${px:.2f} | Reason: {sig['reason']}")
+            for pid, pos in list(self.active_positions.items()):
+                if pos.get("etf_level") == 1 and pos.get("ticker") == ticker:
+                    sell_shares = pos.get("quantity", 0)
+                    if sell_shares > 0 and not self.dry_run and l1.trading_client:
+                        try:
+                            req = MarketOrderRequest(symbol=ticker, qty=sell_shares, side=OrderSide.SELL, time_in_force=TimeInForce.DAY)
+                            l1.trading_client.submit_order(req)
+                        except Exception as e:
+                            logger.error(f"[L1 KOTH Exit Order Error] {ticker}: {e}")
+                    self._close_position(pos, exit_price=px, exit_reason=sig["reason"])
+                    if pid in self.active_positions:
+                        del self.active_positions[pid]
+
+        # 2. Event-Driven Post T+3 Filings (Branch A & Branch B)
+        event_sigs = self.l1_koth_machine.evaluate_pending_filings(today, koth_prices)
+        for sig in event_sigs:
+            action = sig["action"]
+            if action == "SWAP_SLOT_2":
+                evicted = sig["evicted_ticker"]
+                replacing = sig["replacing_ticker"]
+                logger.info(f"[L1 KOTH BRANCH A] {sig['reason']}")
+                if evicted:
+                    for pid, pos in list(self.active_positions.items()):
+                        if pos.get("etf_level") == 1 and pos.get("ticker") == evicted:
+                            sell_shares = pos.get("quantity", 0)
+                            if sell_shares > 0 and not self.dry_run and l1.trading_client:
+                                try:
+                                    req = MarketOrderRequest(symbol=evicted, qty=sell_shares, side=OrderSide.SELL, time_in_force=TimeInForce.DAY)
+                                    l1.trading_client.submit_order(req)
+                                except Exception as e:
+                                    logger.error(f"[L1 KOTH Evict Order Error] {evicted}: {e}")
+                            self._close_position(pos, exit_price=self.get_realtime_price(evicted) or 0.0, exit_reason=sig["reason"])
+                            if pid in self.active_positions:
+                                del self.active_positions[pid]
+                rep_px = self.get_realtime_price(replacing) or 100.0
+                slot_dollar = pv * (1.0 / 12.0)
+                buy_qty = int(slot_dollar / rep_px) if rep_px > 0 else 0
+                if buy_qty > 0 and not self.dry_run and l1.trading_client:
+                    try:
+                        req = MarketOrderRequest(symbol=replacing, qty=buy_qty, side=OrderSide.BUY, time_in_force=TimeInForce.DAY)
+                        l1.trading_client.submit_order(req)
+                    except Exception as e:
+                        logger.error(f"[L1 KOTH Buy Order Error] {replacing}: {e}")
+
+        # 3. Quarterly Drift Rebalance ([6.67%, 10.00%])
+        slot_values = {}
+        for tk in self.l1_koth_machine.get_all_active_tickers():
+            px = self.get_realtime_price(tk) or 100.0
+            pos_val = pv * (1.0 / 12.0)
+            for pid, pos in self.active_positions.items():
+                if pos.get("etf_level") == 1 and pos.get("ticker") == tk:
+                    pos_val = pos.get("quantity", 0) * px
+            slot_values[tk] = pos_val
+
+        drift_sigs = self.l1_koth_machine.evaluate_quarterly_drift(today, slot_values, pv)
+        for dsig in drift_sigs:
+            tk = dsig["ticker"]
+            logger.info(f"[L1 KOTH DRIFT REBALANCE] {dsig['action']} on {tk} | {dsig['reason']}")
+
+        # ── 2. SYSTEMATIC EXITS FOR LEVEL 1 POSITIONS ──────────────────────────
+        l1_positions = [
+            (pid, p) for pid, p in list(self.active_positions.items())
+            if p.get("etf_level") == 1 and p.get("ticker") != self.l1_bond_symbol
+        ]
+        for pid, pos in l1_positions:
+            ticker = pos["ticker"]
+            px = self.get_realtime_price(ticker)
+            if not px or px <= 0:
+                continue
+
+            exit_sig = self.l1_state_machine.evaluate_exit_signal(
+                ticker=ticker,
+                current_price=px,
+                current_date=today,
+            )
+            if exit_sig:
+                sell_shares = exit_sig["shares"]
+                logger.info(f"[L1 GRAHAM EXIT] {ticker} | {sell_shares} shares @ ${px:.2f} | Reason: {exit_sig['reason']}")
+                if not self.dry_run and l1.trading_client:
+                    try:
+                        req = MarketOrderRequest(
+                            symbol=ticker,
+                            qty=sell_shares,
+                            side=OrderSide.SELL,
+                            time_in_force=TimeInForce.DAY,
+                        )
+                        l1.trading_client.submit_order(req)
+                    except Exception as e:
+                        logger.error(f"[L1 Exit Order Error] {ticker}: {e}")
+
+                self._close_position(pos, exit_price=px, exit_reason=exit_sig["reason"])
+                if pid in self.active_positions:
+                    del self.active_positions[pid]
+
+        # ── 3. CANDIDATE SCREENING & 3-TRANCHE SCALE-IN ENTRIES ────────────────
+        if self.l1_last_evaluation_date == today:
+            return  # Run once daily for fundamental screening
+
+        # Compute current sector weights in L1
+        sector_weights: Dict[str, float] = {}
+        for pid, pos in self.active_positions.items():
+            if pos.get("etf_level") == 1:
+                sec = pos.get("sector", "Industrial")
+                val = pos.get("quantity", 0) * (self.get_realtime_price(pos.get("ticker", "")) or pos.get("entry_price", 0))
+                sector_weights[sec] = sector_weights.get(sec, 0.0) + (val / pv)
+
+        for ticker in self.l1_universe:
+            px = self.get_realtime_price(ticker)
+            if not px or px <= 0:
+                continue
+
+            arch = SectorRouter.resolve_archetype(ticker)
+            sec_name = arch.value
+
+            # Extract PIT metrics if not cached
+            if ticker not in self.l1_state_machine.cached_screen_results:
+                pit = SecEdgarPointInTimeAdapter.extract_point_in_time_metrics(ticker, as_of_datetime=now_est)
+                if pit:
+                    self.l1_state_machine.register_filing_update(pit, px, arch, yield_aaa=0.045)
+
+            # Evaluate Entry Tranche
+            entry_sig = self.l1_state_machine.evaluate_entry_tranche(
+                ticker=ticker,
+                current_price=px,
+                current_date=today,
+                portfolio_equity=pv,
+                existing_sector_weights=sector_weights,
+                sector_name=sec_name,
+            )
+
+            if entry_sig:
+                shares = entry_sig["shares"]
+                dollar_val = round(shares * px, 2)
+                logger.info(
+                    f"[L1 GRAHAM ENTRY] {ticker} | Tranche {entry_sig['tranche']} | "
+                    f"{shares} shares @ ${px:.2f} (${dollar_val:,.2f}) | {entry_sig['reason']}"
+                )
+
+                alpaca_order_id = None
+                if not self.dry_run and l1.trading_client:
+                    try:
+                        req = MarketOrderRequest(
+                            symbol=ticker,
+                            qty=shares,
+                            side=OrderSide.BUY,
+                            time_in_force=TimeInForce.DAY,
+                        )
+                        submitted = l1.trading_client.submit_order(req)
+                        alpaca_order_id = str(submitted.id)
+                    except Exception as e:
+                        logger.error(f"[L1 Graham Order Error] {ticker}: {e}")
+                        continue
+
+                pos_rec = {
+                    "pos_id": f"L1_Graham_{ticker}_{datetime.now().strftime('%H%M%S')}",
+                    "alpaca_order_id": alpaca_order_id,
+                    "strategy": "InteligentInvestor",
+                    "ticker": ticker,
+                    "side": "BUY",
+                    "entry_price": px,
+                    "quantity": shares,
+                    "stop_loss": round(px * 0.70, 2),  # No trailing stop, structural only
+                    "take_profit": round(px * 1.50, 2),
+                    "entry_time": datetime.now(self.tz_est),
+                    "status": "OPEN",
+                    "etf_level": 1,
+                    "sector": sec_name,
+                }
+                db_id = self._record_order_to_database(pos_rec, dollar_val, etf_level=1)
+                pos_rec["db_order_id"] = db_id
+                self.active_positions[pos_rec["pos_id"]] = pos_rec
+
+                self._notify_l1_graham_executed(
+                    ticker=ticker,
+                    side="BUY",
+                    qty=shares,
+                    price=px,
+                    notional=dollar_val,
+                    reason=entry_sig["reason"],
+                    order_id=alpaca_order_id,
+                )
+                sector_weights[sec_name] = sector_weights.get(sec_name, 0.0) + (dollar_val / pv)
+
+        self.l1_last_evaluation_date = today
+        self._sync_sub_accounts_database()
+        self._persist_state()
+
+    def _notify_l1_graham_executed(
+        self,
+        ticker: str,
+        side: str,
+        qty: int,
+        price: float,
+        notional: float,
+        reason: str,
+        order_id: Optional[str] = None
+    ):
+        """Dispatches notification for Level 1 Intelligent Investor execution."""
+        msg = (
+            "🏛️ <b>INTELLIGENT INVESTOR EXECUTED</b>\n\n"
+            "<b>Portfolio Tier:</b> <code>Level 1: Boomer Haven ETF</code>\n"
+            "<b>Strategy:</b> <code>InteligentInvestor (Benjamin Graham Framework)</code>\n"
+            f"<b>Asset:</b> <b>{ticker}</b> | {side}\n"
+            f"<b>Quantity:</b> <code>{qty:,}</code> shares\n"
+            f"<b>Executed Price:</b> <code>${price:.2f}</code>\n"
+            f"<b>Total Allocation:</b> <code>${notional:,.2f}</code>\n"
+            f"<b>Thesis / Reason:</b> <code>{reason}</code>\n"
+            f"<b>Broker Order ID:</b> <code>{order_id or 'N/A'}</code>\n\n"
+            "<i>🛡️ Strictly Managed for Level 1 Boomer Haven Conservative ETF</i>"
+        )
+        self._notify_telegram(msg)
 
     def _evaluate_l1_index_dca(self, now_est: datetime):
         """
@@ -1840,7 +2204,7 @@ class LiveNewsTraderService:
                 pos["ticker"],
                 full_name,
                 etf_level,
-                pos.get("status", "Open"),
+                str(pos.get("status", "Open")).strip().capitalize(),
                 buy_px,
                 sell_px,
                 pos.get("profit"),
