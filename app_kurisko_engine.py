@@ -27,13 +27,14 @@ import pandas as pd
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 import streamlit as st
-from dotenv import load_dotenv
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 if BASE_DIR not in sys.path:
     sys.path.insert(0, BASE_DIR)
 
-load_dotenv(os.path.join(BASE_DIR, ".env"))
+from gotti_env import load_gotti_env, alpaca_keys, db_params
+
+load_gotti_env()
 
 from strategies.kurisko_quad_rotation import (
     KuriskoConfig,
@@ -43,7 +44,6 @@ from strategies.kurisko_quad_rotation import (
     add_organized_channel_features,
     evaluate_bull_flag_2020,
     evaluate_bear_flag_short,
-    check_mandatory_long_exit,
 )
 
 # ==============================================================================
@@ -177,7 +177,7 @@ def build_textbook_holy_grail_demo(direction: int = 1) -> Tuple[pd.DataFrame, Di
         {"open": opens, "high": highs, "low": lows, "close": closes, "volume": np.full(len(idx), 15000.0)},
         index=idx,
     )
-    df = compute_kurisko_indicators(df, macro_k_smooth=3)
+    df = compute_kurisko_indicators(df, macro_k_smooth=1)
     df = add_organized_channel_features(df, window=25, band_std=1.75, r2_min=0.35)
 
     # Ensure crisp textbook stochastic readings at bars 31..46 so all 4 bands cleanly demonstrate the anatomy
@@ -224,14 +224,10 @@ def load_recent_news_tickers() -> List[Dict[str, Any]]:
     """Fetches recent news/signal tickers from MySQL gotti DB (gracefully falls back if offline)."""
     try:
         import pymysql
-        conn = pymysql.connect(
-            host=os.getenv("DB_HOST", "127.0.0.1"),
-            port=int(os.getenv("DB_PORT", "3306")),
-            user=os.getenv("DB_USER", "root"),
-            password=os.getenv("DB_PASSWORD", ""),
-            database=os.getenv("DB_NAME", "gotti"),
-            connect_timeout=5,
-        )
+        conn = pymysql.connect(**db_params(), connect_timeout=5)
+    except Exception:
+        return []
+    try:
         cur = conn.cursor()
         cur.execute(
             """
@@ -260,10 +256,11 @@ def load_recent_news_tickers() -> List[Dict[str, Any]]:
                 except Exception:
                     pass
             rows.append({"date": str(d), "ticker": tkr, "sentiment": pol, "headline": headline})
-        conn.close()
         return rows
     except Exception:
         return []
+    finally:
+        conn.close()
 
 
 @st.cache_data(ttl=300)
@@ -273,8 +270,7 @@ def fetch_live_ticker_data(ticker: str, session_date_str: str, tf_rule: str) -> 
     from alpaca.data.requests import StockBarsRequest
     from alpaca.data.timeframe import TimeFrame, TimeFrameUnit
 
-    api_key = os.getenv("ALPACA_API_KEY") or os.getenv("APCA_API_KEY_PAPER")
-    api_secret = os.getenv("ALPACA_API_SECRET") or os.getenv("APCA_API_SECRET_KEY_PAPER")
+    api_key, api_secret = alpaca_keys()
     client = StockHistoricalDataClient(api_key, api_secret)
 
     target_d = pd.to_datetime(session_date_str).date()
@@ -314,7 +310,7 @@ def fetch_live_ticker_data(ticker: str, session_date_str: str, tf_rule: str) -> 
     if sub.empty:
         return sub
 
-    df_ind = compute_kurisko_indicators(sub, macro_k_smooth=10)
+    df_ind = compute_kurisko_indicators(sub, macro_k_smooth=1)
     df_ind = add_organized_channel_features(df_ind, window=25, band_std=1.75, r2_min=0.35)
     # Slice to target session date (falling back to most recent available date if holiday)
     avail_dates = sorted(set(df_ind.index.date))

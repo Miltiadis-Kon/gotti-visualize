@@ -7,37 +7,25 @@ Provides clean, structured Pandas DataFrames ready for Lumibot, Plotly, or Panda
 """
 
 import os
+import sys
 import logging
 from typing import Optional, List, Dict, Any
 import pandas as pd
 import mysql.connector
-from dotenv import load_dotenv
 
-load_dotenv()
-# Also search common env locations
-for p in ["E:/repos/gotti-backend/.env", "E:/repos/stock-alchemist/.env", ".env"]:
-    if os.path.exists(p):
-        load_dotenv(p)
+_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+from gotti_env import load_gotti_env, db_params  # noqa: E402  (loads the root .env on the host)
+
+load_gotti_env()
 
 logger = logging.getLogger("MySQLCandleFeed")
 
 
 def get_mysql_connection():
     """Returns a connection to the local MySQL database."""
-    host = os.getenv("DB_HOST", os.getenv("MYSQL_HOST", "127.0.0.1"))
-    port = int(os.getenv("DB_PORT", os.getenv("MYSQL_PORT", 3306)))
-    user = os.getenv("DB_USER", os.getenv("DB_USERNAME", "root"))
-    password = os.getenv("DB_PASSWORD", "")
-    database = os.getenv("DB_NAME", os.getenv("DB_DATABASE", "gotti"))
-
-    return mysql.connector.connect(
-        host=host,
-        port=port,
-        user=user,
-        password=password,
-        database=database,
-        autocommit=True
-    )
+    return mysql.connector.connect(**db_params(), autocommit=True)
 
 
 class MySQLCandleFeed:

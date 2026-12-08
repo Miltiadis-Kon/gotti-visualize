@@ -3,19 +3,27 @@ John Kurisko's Quad Rotation Scalping Framework (kurisko_quad_rotation.py)
 ==========================================================================
 Implements the full algorithmic specification of John Kurisko's 3 Scalping Setups:
 
-Core Indicator Stack (Fast Stochastic %D signal line only + Full Stochastic macro):
-  - D_fast  : Fast Stochastic (9, 3)       — Primary execution trigger & divergence oscillator
-  - D_med1  : Fast Stochastic (14, 3)      — Secondary divergence confirmation
-  - D_med2  : Fast Stochastic (40, 4)      — Intermediate momentum & flag strength grader
-  - D_macro : Full Stochastic (60, 10, 10) — Macro trend proxy (1m -> 5m 9,3 mirror)
-  - EMAs    : 20 EMA, 50 EMA, 200 EMA
+Core Indicator Stack (four Fast Stochastics, %D signal line only):
+  - D_fast  : Fast Stochastic (9, 3)   — Primary execution trigger & divergence oscillator
+  - D_med1  : Fast Stochastic (14, 3)  — Secondary divergence confirmation
+  - D_med2  : Fast Stochastic (40, 4)  — Intermediate momentum & flag strength grader
+  - D_macro : Fast Stochastic (60, 10) — "The key": ~5m trend on the 1m chart (lines at 20/80/85/90)
+  - EMAs    : 20 EMA (entries), 50 EMA, 200 EMA (trend filter)
   - Levels  : Intraday VWAP, Current Day High/Low, Previous Day High/Low/Close (PDH/PDL/PDC)
   - Channel : Rolling linear regression pullback channel (1-2-3 proxy)
 
 Implemented Strategies:
-  1. Super Signal (Quad Rotation + Bullish/Bearish Divergence) — 4-stage state machine
-  2. 20/20 Bull Flag (Embedded Continuation) — with 40,4 strength grading & 50% scaling
-  3. Bear Flag & Mandatory Embedded Exit Rule — short continuation + long risk override
+  1. Quad Divergence / Super Signal ("Holy Grail") — all 4 bands < 20, then price makes an
+     equal/lower low while 9-3 makes a higher low and turns up above 20. Stop 1-2 ticks under
+     the pattern low; first profits when 9-3 rotates back above 80; trail the rest.
+  2. 20/20 Bull Flag — price above the 50 EMA, 60-10 embedded >= 85 (ideally 90+), buy when
+     price touches the 20 EMA OR 9-3 touches 20, whichever comes first. First profits on the
+     first candle out of the flag. Bear Flag mirror: below the 200 EMA, 60-10 stuck under
+     20-30, sell each 9-3 rotation up to 80.
+  3. Exit management ("when to get out") — on the first 9-3 rotation to 80 check the bigger
+     trend. Downtrend bounce (below 200 EMA, 60-10 falling / under 30, price under the
+     20/50 EMA): take profits and move the stop to breakeven. Not a downtrend (above the
+     200 EMA and VWAP): wider trailing stop, time the exit by the 60-10 rotation instead.
 
 Includes both:
   - Pure bar-by-bar simulation engine & signal evaluators (zero-lookahead)
@@ -66,13 +74,13 @@ def full_stochastic_d(
     low: pd.Series,
     close: pd.Series,
     k_period: int = 60,
-    k_smooth: int = 10,
+    k_smooth: int = 1,
     d_period: int = 10,
 ) -> pd.Series:
     """
-    Full Stochastic (60, 10, 10) %D line per Kurisko's DayTradingRadio blueprint:
-      raw %K(60) -> smooth %K = SMA_10(raw %K) -> %D = SMA_10(smooth %K)
-    If k_smooth == 1, reduces identically to Fast Stochastic (60, 10).
+    60-period stochastic %D line. Kurisko's Quad Rotation uses the FAST stochastic (60, 10),
+    which is k_smooth == 1 (the default). k_smooth > 1 gives the slower Full Stochastic
+    variant: raw %K(60) -> smooth %K = SMA_k(raw %K) -> %D = SMA_10(smooth %K).
     """
     lowest_low = low.rolling(window=k_period, min_periods=k_period).min()
     highest_high = high.rolling(window=k_period, min_periods=k_period).max()
@@ -164,7 +172,7 @@ def compute_rolling_channel(
 
 def compute_kurisko_indicators(
     df: pd.DataFrame,
-    macro_k_smooth: int = 10,
+    macro_k_smooth: int = 1,
     channel_window: int = 25,
 ) -> pd.DataFrame:
     """
@@ -266,7 +274,7 @@ def compute_kurisko_indicators(
 class KuriskoConfig:
     """Hyperparameters matching Kurisko's video + DayTradingRadio blueprint."""
     # Indicator config
-    macro_k_smooth: int = 10            # 10 = Full Stoch (60,10,10); 1 = Fast (60,10)
+    macro_k_smooth: int = 1             # 1 = Fast Stoch (60,10) per Kurisko; >1 = Full Stoch variant
     channel_window: int = 25
 
     # Strategy 1: Super Signal (Quad Rotation + Divergence)
@@ -281,25 +289,35 @@ class KuriskoConfig:
     require_hps_or_channel: bool = True # Require lower/upper channel or HPS level confluence
     require_reversal_candle: bool = False  # Optional strict reversal candle cap
     super_stop_atr_buffer: float = 0.15 # Equity proxy for 1-2 ticks under pattern low
+    super_tp1_fraction: float = 0.50    # First profits when 9,3 rotates back above 80 (below 20 for shorts)
+    runner_trail_atr_mult: float = 1.0  # Trailing stop on the rest of the position
+    wide_trail_atr_mult: float = 2.0    # Wider trail when the trade is with the bigger trend
+    macro_rotation_level: float = 80.0  # With-trend exits are timed by the 60,10 rotation, not the 9,3
 
     # Strategy 2: 20/20 Bull Flag (Embedded Continuation)
-    flag_macro_min: float = 80.0        # 60,10 embedded >= 80
-    flag_macro_high_conv: float = 85.0  # Ideal 85-90+
+    flag_macro_min: float = 85.0        # 60,10 embedded: stays above 85
+    flag_macro_high_conv: float = 90.0  # Ideally above 90 (the higher, the stronger the trend)
     flag_med2_strong: float = 80.0      # 40,4 strength grader
-    flag_fast_touch: float = 20.0       # 9,3 drops to <= 20
+    flag_fast_touch: float = 20.0       # 9,3 touches the 20 line
+    flag_fast_pullback_max: float = 50.0  # On an EMA-touch entry the 9,3 must already have dropped back this far
     flag_impulse_bars: int = 10
     flag_impulse_atr_mult: float = 1.5  # Flagpole >= 1.5 * ATR(14) expansion from EMA20
     flag_ema_tol_atr: float = 0.35      # Pullback proximity to 20 EMA
     allow_weak_flag: bool = True        # If True, trade weak 40,4 flags at 0.5x size
     flag_scalp_atr_target: float = 1.5  # Equity proxy for 3-5 pt ES scalp
     flag_stop_atr_mult: float = 0.25    # V1: 0.25x ATR; V2: 1.0x ATR barrier
+    # "First candle out of the flag" (first profits): "prev_bar" = close beyond the previous bar,
+    # "flag_high" = close beyond the last `flag_pullback_bars` bars at entry, "pole_high" = close beyond the pole extreme
+    flag_profit_trigger: str = "prev_bar"
+    flag_pullback_bars: int = 3
 
     # Strategy 3: Bear Flag & Embedded Exit Rule
-    bear_macro_max: float = 25.0        # 60,10 pinned under 20-25
-    bear_macro_entry_max: float = 20.0  # Strict <= 20 for standalone short entries
+    bear_macro_max: float = 30.0        # Downtrend warning: 60,10 holding under 30 (or falling)
+    bear_macro_entry_max: float = 30.0  # Bear flag entries: 60,10 stuck under 20-30
     bear_med2_strong: float = 20.0      # 40,4 strength grader <= 20
     bear_fast_touch: float = 80.0       # 9,3 counter-rotates >= 80
-    enable_mandatory_exit: bool = True  # Strategy 3 protective exit override for longs
+    enable_mandatory_exit: bool = True  # Strategy 3 "must take it off" rule on counter-trend bounces
+    downtrend_exit_fraction: float = 0.50  # Share taken off at 9,3 = 80 in a downtrend; rest goes to breakeven (1.0 = flatten)
 
     # V2 Production Bot & Quantitative Research Upgrades (RockBot V3.0 + JFE/arXiv)
     entry_start_hhmm: Tuple[int, int] = (9, 35)   # V1: 09:35 ET; V2: 10:00 ET
@@ -613,10 +631,13 @@ def evaluate_bull_flag_2020(
 ) -> Optional[TradeSignal]:
     """
     Evaluates Strategy 2 (20/20 Bull Flag) on the latest bar of `df_window`:
-      1. Flagpole impulse: prior k bars expanded >= 1.5*ATR off EMA_20 with Close > EMA_20 > EMA_50
-      2. Embedded Macro Trend: D_macro (60,10,10) >= 80 (85+ high conviction)
-      3. Strength Grader: D_med2 (40,4) >= 80 -> STRONG (1.0x), else WEAK (0.5x)
-      4. 20/20 Pullback: Low tests/holds EMA_20 & Close >= EMA_20 while D_fast <= 20
+      1. Flagpole impulse: prior k bars expanded >= 1.5*ATR off EMA_20 (steeper than average)
+      2. Uptrend: price trading above the 50 EMA
+      3. Embedded: D_macro (60,10) stays >= 85 (90+ = high conviction)
+      4. 20/20 trigger: price touches the 20 EMA OR D_fast (9,3) touches 20 — whichever
+         comes first (fires only on the first bar of the pullback that satisfies either)
+      5. Strength Grader: D_med2 (40,4) >= 80 -> STRONG (1.0x), else WEAK (0.5x)
+    Stop goes under the flag low (the slide gives none; this follows his general rule).
     """
     if len(df_window) < cfg.flag_impulse_bars + 2:
         return None
@@ -632,27 +653,34 @@ def evaluate_bull_flag_2020(
     if any(np.isnan(x) for x in (dfast, dmed2, dmacro, ema20, ema50, atr)) or atr <= 0:
         return None
 
-    # 1. Embedded Macro Trend
+    # Embedded 60,10: stays above 85
     if float(dmacro) < cfg.flag_macro_min:
         return None
 
-    # 2. 20/20 Convergence: D_fast drops to <= 20 (fresh touch or crossing)
-    if float(dfast) > cfg.flag_fast_touch:
-        return None
-    if float(prev["d_fast"]) <= cfg.flag_fast_touch and float(dfast) >= float(prev["d_fast"]):
-        # Already triggered on prior bar unless still dipping fresh
-        return None
-
-    # Price holds support at or above 20 EMA
-    tol = cfg.flag_ema_tol_atr * float(atr)
+    # Uptrend: trading above the 50 EMA
     close = float(row["close"])
-    low = float(row["low"])
-    if not (low <= float(ema20) + tol and close >= float(ema20) - 0.15 * float(atr)):
-        return None
-    if not (float(ema20) > float(ema50)):
+    if close <= float(ema50):
         return None
 
-    # 3. Flagpole Impulse Check over prior k bars
+    # 20/20 trigger: price touches the 20 EMA OR the 9,3 touches 20, whichever comes first
+    tol = cfg.flag_ema_tol_atr * float(atr)
+
+    def _triggered(r: pd.Series) -> bool:
+        d9 = r["d_fast"]
+        e20 = r["ema_20"]
+        if np.isnan(d9) or np.isnan(e20):
+            return False
+        stoch_touch = float(d9) <= cfg.flag_fast_touch
+        ema_touch = float(r["low"]) <= float(e20) + tol and float(d9) <= cfg.flag_fast_pullback_max
+        return stoch_touch or ema_touch
+
+    if not _triggered(row):
+        return None
+    if _triggered(prev):
+        # Not the first touch of this pullback — the entry was the earlier bar
+        return None
+
+    # Flagpole Impulse Check over prior k bars
     lookback = df_window.iloc[-(cfg.flag_impulse_bars + 1) : -1]
     max_expansion = float((lookback["high"] - lookback["ema_20"]).max())
     if max_expansion < cfg.flag_impulse_atr_mult * float(atr):
@@ -689,19 +717,83 @@ def evaluate_bull_flag_2020(
 # 5. STRATEGY 3: THE BEAR FLAG & MANDATORY EMBEDDED EXIT RULE
 # ==============================================================================
 
-def check_mandatory_long_exit(row: pd.Series, cfg: KuriskoConfig) -> bool:
+def _row_float(row: Optional[pd.Series], *keys: str) -> float:
+    """First non-NaN float among `keys` in `row`, else NaN."""
+    if row is None:
+        return np.nan
+    for k in keys:
+        v = row.get(k, np.nan)
+        try:
+            v = float(v)
+        except (TypeError, ValueError):
+            continue
+        if not np.isnan(v):
+            return v
+    return np.nan
+
+
+def classify_exit_regime(
+    row: pd.Series,
+    prev_row: Optional[pd.Series],
+    side: str,
+    macro_max: float = 30.0,
+) -> str:
     """
-    Strategy 3 Case B — Mandatory Exit Rule for any open long:
-    If D_fast >= 80 while D_macro remains stuck <= 25 (embedded bearish),
-    exit the entire long position immediately.
+    Setup 3 ("when to get out") — check the bigger trend on the first move after entry.
+
+    For a LONG:
+      - "COUNTER_TREND": downtrend bounce. Price below the 200 EMA, 60,10 falling or holding
+        under `macro_max` (30), and price still below the 20/50 EMA. Take profits as the
+        9,3 reaches 80 and move the stop to breakeven.
+      - "WITH_TREND": price above the 200 EMA and VWAP. Give it room: wider trailing stop,
+        time the exit by the 60,10 rotation rather than the 9,3.
+      - "NEUTRAL": neither (or the trend columns are missing) — standard 9,3 profit-taking.
+    SHORT is the exact mirror (above the 200 EMA, 60,10 rising or above 100 - macro_max).
+    """
+    close = _row_float(row, "close")
+    ema200 = _row_float(row, "ema_200")
+    macro = _row_float(row, "d_macro", "d_60_10")
+    if np.isnan(close) or np.isnan(ema200) or np.isnan(macro):
+        return "NEUTRAL"
+    prev_macro = _row_float(prev_row, "d_macro", "d_60_10")
+    emas = [e for e in (_row_float(row, "ema_20"), _row_float(row, "ema_50")) if not np.isnan(e)]
+    vwap = _row_float(row, "vwap")
+
+    if side == "LONG":
+        if close < ema200:
+            macro_weak = macro <= macro_max or (not np.isnan(prev_macro) and macro < prev_macro)
+            under_emas = any(close < e for e in emas)
+            return "COUNTER_TREND" if (macro_weak and under_emas) else "NEUTRAL"
+        if not np.isnan(vwap) and close > vwap:
+            return "WITH_TREND"
+        return "NEUTRAL"
+
+    if close > ema200:
+        macro_strong = macro >= 100.0 - macro_max or (not np.isnan(prev_macro) and macro > prev_macro)
+        over_emas = any(close > e for e in emas)
+        return "COUNTER_TREND" if (macro_strong and over_emas) else "NEUTRAL"
+    if not np.isnan(vwap) and close < vwap:
+        return "WITH_TREND"
+    return "NEUTRAL"
+
+
+def check_mandatory_long_exit(
+    row: pd.Series,
+    cfg: KuriskoConfig,
+    prev_row: Optional[pd.Series] = None,
+) -> bool:
+    """
+    Strategy 3 "must take it off" rule for any open long: the 9,3 shoots back up to 80
+    while the market is in a downtrend (price below the 200 EMA), the 60,10 is falling or
+    holding under 30, and price is still below the 20/50 EMA. It is only a bounce inside a
+    downtrend: take profits as the 9,3 reaches 80 and move the stop to breakeven on the rest.
     """
     if not cfg.enable_mandatory_exit:
         return False
-    dfast = row["d_fast"]
-    dmacro = row["d_macro"]
-    if np.isnan(dfast) or np.isnan(dmacro):
+    dfast = _row_float(row, "d_fast", "d_9_3")
+    if np.isnan(dfast) or dfast < cfg.bear_fast_touch:
         return False
-    return float(dfast) >= cfg.bear_fast_touch and float(dmacro) <= cfg.bear_macro_max
+    return classify_exit_regime(row, prev_row, "LONG", cfg.bear_macro_max) == "COUNTER_TREND"
 
 
 def evaluate_bear_flag_short(
@@ -709,11 +801,11 @@ def evaluate_bear_flag_short(
     cfg: KuriskoConfig,
 ) -> Optional[TradeSignal]:
     """
-    Strategy 3 Case A — Standalone Bear Flag Short Continuation:
-      1. Bearish Regime: Close < EMA_200 and D_macro <= 20 (embedded downside)
+    Bear Flag (mirror of the 20/20 Bull Flag) — short continuation:
+      1. Bearish Regime: Close < EMA_200 and D_macro (60,10) stuck under 20-30
       2. Strength Grader: D_med2 (40,4) <= 20 -> STRONG (1.0x), else WEAK (0.5x)
       3. Price holds at/below 20 EMA
-      4. Counter-Rotation: D_fast rotates >= 80 while D_macro stays <= 20
+      4. Counter-Rotation: sell each time D_fast (9,3) rotates up to 80 while D_macro stays stuck
     """
     if len(df_window) < 6:
         return None
@@ -855,6 +947,18 @@ def simulate_ticker_session(
     start_mins = cfg.entry_start_hhmm[0] * 60 + cfg.entry_start_hhmm[1]
     end_mins = cfg.entry_end_hhmm[0] * 60 + cfg.entry_end_hhmm[1]
 
+    def _scale_out(p: Dict[str, Any], price: float, fraction: float) -> None:
+        """Take first profits on `fraction` of the open size and move the stop to breakeven."""
+        qty = p["qty"] * fraction
+        if p["side"] == "LONG":
+            p["realized_pnl"] += (price * (1.0 - slip) - p["entry_price"]) * qty
+            p["stop_loss"] = max(p["stop_loss"], p["entry_price"])
+        else:
+            p["realized_pnl"] += (p["entry_price"] - price * (1.0 + slip)) * qty
+            p["stop_loss"] = min(p["stop_loss"], p["entry_price"])
+        p["qty"] -= qty
+        p["partial_taken"] = True
+
     for pos_in_day, idx in enumerate(day_indices):
         if idx < 2:
             continue
@@ -875,6 +979,7 @@ def simulate_ticker_session(
             c_p = float(row["close"])
             dfast = float(row["d_fast"]) if not np.isnan(row["d_fast"]) else 50.0
             dmacro = float(row["d_macro"]) if not np.isnan(row["d_macro"]) else 50.0
+            atr_p = float(row["atr_14"]) if not np.isnan(row["atr_14"]) and row["atr_14"] > 0 else c_p * 0.005
 
             exit_price: Optional[float] = None
             exit_reason: Optional[str] = None
@@ -886,75 +991,119 @@ def simulate_ticker_session(
                 exit_reason = "EOD_FLATTEN"
 
             elif pos["side"] == "LONG":
+                pos["peak"] = max(pos["peak"], h_p)
                 # Hard Stop-Loss hit
                 if l_p <= pos["stop_loss"]:
                     exit_price = min(o_p, pos["stop_loss"])
                     exit_reason = "STOP_LOSS"
-                # Strategy 3 Mandatory Exit Rule for Longs
-                elif check_mandatory_long_exit(row, cfg):
-                    exit_price = c_p
-                    exit_reason = "MANDATORY_BEAR_EXIT"
-                    mandatory_exits += 1
                 else:
-                    # Partial Scale-Out (50%) for 20/20 Bull Flag when D_fast >= 80 or scalp TP hit
-                    if pos["strategy"] == "BULL_FLAG_2020" and not pos["partial_taken"]:
-                        hit_tp = pos["take_profit"] is not None and h_p >= pos["take_profit"]
-                        if dfast >= 80.0 or hit_tp:
-                            scale_px = pos["take_profit"] if hit_tp else c_p
-                            scale_px *= (1.0 - slip)
-                            half_qty = pos["qty"] * 0.5
-                            pos["realized_pnl"] += (scale_px - pos["entry_price"]) * half_qty
-                            pos["qty"] -= half_qty
-                            pos["partial_taken"] = True
-                            # Move stop to breakeven
-                            pos["stop_loss"] = max(pos["stop_loss"], pos["entry_price"])
-                    # Runner management for Bull Flag: trail while D_macro >= 80, exit if D_macro drops < 70
-                    if pos["strategy"] == "BULL_FLAG_2020" and pos["partial_taken"]:
-                        if dmacro < 70.0:
-                            exit_price = c_p
-                            exit_reason = "MACRO_UNEMBEDDED"
-                        else:
-                            trail_sl = float(df_ind.iloc[max(0, idx - 3) : idx + 1]["low"].min())
-                            pos["stop_loss"] = max(pos["stop_loss"], trail_sl)
-                    # Super Signal Long Exit: channel upper breakout or D_fast >= 80
-                    elif pos["strategy"] == "SUPER_LONG":
-                        if pos["take_profit"] is not None and h_p >= pos["take_profit"]:
-                            exit_price = pos["take_profit"]
-                            exit_reason = "CHANNEL_BREAKOUT_TP"
-                        elif dfast >= 80.0:
-                            exit_price = c_p
-                            exit_reason = "DFAST_80_TP"
+                    # Setup 3: on the first 9,3 rotation to 80, check the bigger trend
+                    if not pos["partial_taken"] and not pos["let_run"] and dfast >= cfg.bear_fast_touch:
+                        regime = classify_exit_regime(row, prev_row, "LONG", cfg.bear_macro_max)
+                        if regime == "COUNTER_TREND" and not cfg.enable_mandatory_exit:
+                            regime = "NEUTRAL"
+                        if regime == "COUNTER_TREND":
+                            # Only a bounce inside a downtrend: must take it off
+                            mandatory_exits += 1
+                            if cfg.downtrend_exit_fraction >= 1.0:
+                                exit_price = c_p
+                                exit_reason = "MANDATORY_BEAR_EXIT"
+                            else:
+                                _scale_out(pos, c_p, cfg.downtrend_exit_fraction)
+                        elif pos["strategy"] == "SUPER_LONG":
+                            if regime == "WITH_TREND":
+                                # Very bullish: let it play out on a wider trail, exit by the 60,10
+                                pos["let_run"] = True
+                            else:
+                                _scale_out(pos, c_p, cfg.super_tp1_fraction)
+
+                    if exit_price is None and pos["strategy"] == "BULL_FLAG_2020":
+                        # First profits on the first candle out of the flag (or the scalp target)
+                        if not pos["partial_taken"]:
+                            hit_tp = pos["take_profit"] is not None and h_p >= pos["take_profit"]
+                            out_of_flag = idx > pos["entry_idx"] and c_p > (
+                                float(prev_row["high"]) if pos["flag_out_level"] is None else pos["flag_out_level"]
+                            )
+                            if hit_tp or out_of_flag:
+                                _scale_out(pos, pos["take_profit"] if hit_tp else c_p, 0.5)
+                        # Runner: trail while the 60,10 stays embedded, exit once it drops < 70
+                        if pos["partial_taken"]:
+                            if dmacro < 70.0:
+                                exit_price = c_p
+                                exit_reason = "MACRO_UNEMBEDDED"
+                            else:
+                                trail_sl = float(df_ind.iloc[max(0, idx - 3) : idx + 1]["low"].min())
+                                pos["stop_loss"] = max(pos["stop_loss"], trail_sl)
+
+                    elif exit_price is None and pos["strategy"] == "SUPER_LONG":
+                        if pos["let_run"]:
+                            prev_macro = float(prev_row["d_macro"]) if not np.isnan(prev_row["d_macro"]) else dmacro
+                            if not pos["partial_taken"]:
+                                if dmacro >= cfg.macro_rotation_level:
+                                    _scale_out(pos, c_p, cfg.super_tp1_fraction)
+                            elif dmacro < cfg.macro_rotation_level <= prev_macro:
+                                exit_price = c_p
+                                exit_reason = "MACRO_ROTATION_EXIT"
+                            if exit_price is None:
+                                pos["stop_loss"] = max(pos["stop_loss"], pos["peak"] - cfg.wide_trail_atr_mult * atr_p)
+                        elif pos["partial_taken"]:
+                            pos["stop_loss"] = max(pos["stop_loss"], pos["peak"] - cfg.runner_trail_atr_mult * atr_p)
 
             else:  # SHORT
+                pos["trough"] = min(pos["trough"], l_p)
                 if h_p >= pos["stop_loss"]:
                     exit_price = max(o_p, pos["stop_loss"])
                     exit_reason = "STOP_LOSS"
                 else:
-                    # Partial Scale-Out (50%) for Bear Flag when D_fast <= 20 or scalp TP hit
-                    if pos["strategy"] == "BEAR_FLAG" and not pos["partial_taken"]:
-                        hit_tp = pos["take_profit"] is not None and l_p <= pos["take_profit"]
-                        if dfast <= 20.0 or hit_tp:
-                            scale_px = pos["take_profit"] if hit_tp else c_p
-                            scale_px *= (1.0 + slip)
-                            half_qty = pos["qty"] * 0.5
-                            pos["realized_pnl"] += (pos["entry_price"] - scale_px) * half_qty
-                            pos["qty"] -= half_qty
-                            pos["partial_taken"] = True
-                            pos["stop_loss"] = min(pos["stop_loss"], pos["entry_price"])
-                    if pos["strategy"] == "BEAR_FLAG" and pos["partial_taken"]:
-                        if dmacro > 30.0:
-                            exit_price = c_p
-                            exit_reason = "MACRO_UNEMBEDDED"
-                        else:
-                            trail_sl = float(df_ind.iloc[max(0, idx - 3) : idx + 1]["high"].max())
-                            pos["stop_loss"] = min(pos["stop_loss"], trail_sl)
-                    elif pos["strategy"] == "SUPER_SHORT":
-                        if pos["take_profit"] is not None and l_p <= pos["take_profit"]:
-                            exit_price = pos["take_profit"]
-                            exit_reason = "CHANNEL_BREAKOUT_TP"
-                        elif dfast <= 20.0:
-                            exit_price = c_p
-                            exit_reason = "DFAST_20_TP"
+                    # Setup 3 mirror: on the first 9,3 rotation to 20, check the bigger trend
+                    if not pos["partial_taken"] and not pos["let_run"] and dfast <= cfg.flag_fast_touch:
+                        regime = classify_exit_regime(row, prev_row, "SHORT", cfg.bear_macro_max)
+                        if regime == "COUNTER_TREND" and not cfg.enable_mandatory_exit:
+                            regime = "NEUTRAL"
+                        if regime == "COUNTER_TREND":
+                            mandatory_exits += 1
+                            if cfg.downtrend_exit_fraction >= 1.0:
+                                exit_price = c_p
+                                exit_reason = "MANDATORY_BULL_EXIT"
+                            else:
+                                _scale_out(pos, c_p, cfg.downtrend_exit_fraction)
+                        elif pos["strategy"] == "SUPER_SHORT":
+                            if regime == "WITH_TREND":
+                                pos["let_run"] = True
+                            else:
+                                _scale_out(pos, c_p, cfg.super_tp1_fraction)
+
+                    if exit_price is None and pos["strategy"] == "BEAR_FLAG":
+                        # First profits on the first candle out of the flag (or the scalp target)
+                        if not pos["partial_taken"]:
+                            hit_tp = pos["take_profit"] is not None and l_p <= pos["take_profit"]
+                            out_of_flag = idx > pos["entry_idx"] and c_p < (
+                                float(prev_row["low"]) if pos["flag_out_level"] is None else pos["flag_out_level"]
+                            )
+                            if hit_tp or out_of_flag:
+                                _scale_out(pos, pos["take_profit"] if hit_tp else c_p, 0.5)
+                        if pos["partial_taken"]:
+                            if dmacro > cfg.bear_macro_max + 10.0:
+                                exit_price = c_p
+                                exit_reason = "MACRO_UNEMBEDDED"
+                            else:
+                                trail_sl = float(df_ind.iloc[max(0, idx - 3) : idx + 1]["high"].max())
+                                pos["stop_loss"] = min(pos["stop_loss"], trail_sl)
+
+                    elif exit_price is None and pos["strategy"] == "SUPER_SHORT":
+                        low_level = 100.0 - cfg.macro_rotation_level
+                        if pos["let_run"]:
+                            prev_macro = float(prev_row["d_macro"]) if not np.isnan(prev_row["d_macro"]) else dmacro
+                            if not pos["partial_taken"]:
+                                if dmacro <= low_level:
+                                    _scale_out(pos, c_p, cfg.super_tp1_fraction)
+                            elif dmacro > low_level >= prev_macro:
+                                exit_price = c_p
+                                exit_reason = "MACRO_ROTATION_EXIT"
+                            if exit_price is None:
+                                pos["stop_loss"] = min(pos["stop_loss"], pos["trough"] + cfg.wide_trail_atr_mult * atr_p)
+                        elif pos["partial_taken"]:
+                            pos["stop_loss"] = min(pos["stop_loss"], pos["trough"] + cfg.runner_trail_atr_mult * atr_p)
 
             if exit_price is not None:
                 if pos["side"] == "LONG":
@@ -1037,6 +1186,13 @@ def simulate_ticker_session(
             if qty < 1:
                 continue
 
+            # Level a candle must close beyond to count as "out of the flag"
+            flag_out_level: Optional[float] = None
+            if cfg.flag_profit_trigger in ("flag_high", "pole_high"):
+                n_back = cfg.flag_pullback_bars if cfg.flag_profit_trigger == "flag_high" else cfg.flag_impulse_bars + 1
+                span = df_ind.iloc[max(0, idx - n_back + 1) : idx + 1]
+                flag_out_level = float(span["high"].max()) if signal.side == "LONG" else float(span["low"].min())
+
             pos = {
                 "strategy": signal.strategy,
                 "side": signal.side,
@@ -1051,6 +1207,11 @@ def simulate_ticker_session(
                 "risk_dollars": target_risk_dollars,
                 "realized_pnl": 0.0,
                 "partial_taken": False,
+                "let_run": False,
+                "flag_out_level": flag_out_level,
+                "entry_idx": idx,
+                "peak": fill_entry,
+                "trough": fill_entry,
                 "entry_reason": signal.reason,
             }
             trades_today += 1
@@ -1083,7 +1244,7 @@ def get_lumibot_strategy_class():
             "RiskPct": 0.005,
             "Mode": "COMBINED",       # "SUPER_SIGNAL", "BULL_FLAG", "BEAR_FLAG", "COMBINED"
             "Timeframe": "minute",    # "minute" (1m) or "5 minutes"
-            "MacroKSmooth": 10,
+            "MacroKSmooth": 1,        # 1 = Fast Stochastic (60,10)
         }
 
         def initialize(self):
@@ -1091,7 +1252,7 @@ def get_lumibot_strategy_class():
             self.sleeptime = "1M"
             self.cfg = KuriskoConfig(
                 base_risk_pct=float(self.parameters.get("RiskPct", 0.005)),
-                macro_k_smooth=int(self.parameters.get("MacroKSmooth", 10)),
+                macro_k_smooth=int(self.parameters.get("MacroKSmooth", 1)),
             )
             self.sm = SuperSignalStateMachine(self.cfg)
             self._last_signal: Optional[TradeSignal] = None
@@ -1150,8 +1311,13 @@ class HolyGrailConfig:
     equity_atr_stop_mult: float = 0.35   # Set 0.0 for strict futures ticks; >0 for news equities
     base_dollar_risk: float = 250.0      # Constant 1R dollar risk
     holy_grail_size_mult: float = 2.0    # Tier-2 sizing ("bigger amount of shares" / MES -> ES)
-    tp1_fraction: float = 0.50           # First profit scale-out at 9-3 >= 80 / <= 20 outside channel
+    tp1_fraction: float = 0.50           # First profits when 9-3 rotates back above 80 (below 20 for shorts)
     runner_trail_atr_mult: float = 1.0   # Trailing stop distance for remaining 50%
+    # Setup 3 exit management ("when to get out")
+    counter_trend_macro_max: float = 30.0    # Downtrend bounce: 60-10 falling or holding under 30
+    counter_trend_tp_fraction: float = 0.50  # Taken off at 9-3 = 80 in a downtrend; rest to breakeven
+    with_trend_trail_atr_mult: float = 2.0   # Wider trailing stop when above the 200 EMA and VWAP
+    macro_rotation_level: float = 80.0       # With-trend exits are timed by the 60-10 rotation
 
 
 @dataclass
@@ -1165,6 +1331,7 @@ class HolyGrailPosition:
     channel_upper_at_entry: float
     channel_lower_at_entry: float
     tp1_taken: bool = False
+    let_run: bool = False                # With-trend: wider trail, exit timed by the 60-10
     peak_price: float = 0.0
     trough_price: float = np.inf
     realized_pnl: float = 0.0
@@ -1289,6 +1456,31 @@ class HolyGrailQuadDivergence:
         dollar_risk = self.cfg.base_dollar_risk * self.cfg.holy_grail_size_mult
         return max(1, int(dollar_risk // risk_per_share))
 
+    def _close_all(self, p: HolyGrailPosition, i: int, price: float, reason: str) -> str:
+        p.realized_pnl += p.direction * (price - p.entry_price) * p.shares
+        p.shares = 0
+        p.exit_idx = i
+        p.exit_price = price
+        p.exit_reason = reason
+        self.closed.append(p)
+        self.pos = None
+        return reason
+
+    def _take_tp1(self, p: HolyGrailPosition, i: int, row: pd.Series, fraction: float, action: str) -> str:
+        """Take first profits on `fraction` of the position and move the stop to breakeven."""
+        price = float(row["close"])
+        qty = min(p.shares, max(1, int(p.shares * fraction)))
+        if qty >= p.shares:
+            return self._close_all(p, i, price, action)
+        p.realized_pnl += p.direction * (price - p.entry_price) * qty
+        p.shares -= qty
+        p.tp1_taken = True
+        if p.direction == 1:
+            p.stop_price = max(p.stop_price, p.entry_price)
+        else:
+            p.stop_price = min(p.stop_price, p.entry_price)
+        return action
+
     def on_bar(self, i: int, row: pd.Series, prev: pd.Series, prev2: pd.Series) -> Optional[str]:
         """Process one bar; returns action string if an execution occurs."""
         # ------------------------------------------------------------------
@@ -1310,37 +1502,44 @@ class HolyGrailQuadDivergence:
                     self.pos = None
                     return p.exit_reason
 
-                # B. First Profits: First 9-3 rotation >= 80 OUTSIDE the upper channel
-                if not p.tp1_taken and float(row["d_9_3"]) >= 80.0:
-                    broke_outside = (
-                        float(row["close"]) > p.channel_upper_at_entry
-                        or bool(row.get("outside_up_channel", False))
-                    )
-                    if broke_outside:
-                        sell_qty = max(1, int(p.shares * self.cfg.tp1_fraction))
-                        p.realized_pnl += (float(row["close"]) - p.entry_price) * sell_qty
-                        p.shares -= sell_qty
-                        p.tp1_taken = True
-                        p.stop_price = max(p.stop_price, p.entry_price)
-                        if p.shares == 0:
-                            p.exit_idx = i
-                            p.exit_price = float(row["close"])
-                            p.exit_reason = "TP1_FULL_OUTSIDE_CHANNEL"
-                            self.closed.append(p)
-                            self.pos = None
-                        return "TP1_PARTIAL_OUTSIDE_CHANNEL"
-                    elif float(row["d_60_10"]) <= 25.0:
-                        # Strategy 3 fail-safe: 9-3 exhausted at 80 while still trapped inside channel
-                        p.realized_pnl += (float(row["close"]) - p.entry_price) * p.shares
-                        p.exit_idx = i
-                        p.exit_price = float(row["close"])
-                        p.exit_reason = "TRAPPED_IN_CHANNEL_EXIT"
-                        self.closed.append(p)
-                        self.pos = None
-                        return "TRAPPED_IN_CHANNEL_EXIT"
+                # B. First profits / exit management (Setup 3: check the bigger trend)
+                d9 = float(row["d_9_3"])
+                d60 = float(row["d_60_10"])
+                level = self.cfg.macro_rotation_level
+                action: Optional[str] = None
+                if not p.tp1_taken:
+                    if p.let_run:
+                        # With-trend: first profits timed by the 60-10 rotation, not the 9-3
+                        if d60 >= level:
+                            action = self._take_tp1(p, i, row, self.cfg.tp1_fraction, "TP1_MACRO_ROTATION")
+                    elif d9 >= 80.0:
+                        regime = classify_exit_regime(row, prev, "LONG", self.cfg.counter_trend_macro_max)
+                        if regime == "COUNTER_TREND":
+                            # Only a bounce inside a downtrend: take it off, stop to breakeven
+                            action = self._take_tp1(
+                                p, i, row, self.cfg.counter_trend_tp_fraction, "TP1_COUNTER_TREND_BOUNCE"
+                            )
+                        elif regime == "WITH_TREND":
+                            p.let_run = True
+                        else:
+                            broke_outside = (
+                                float(row["close"]) > p.channel_upper_at_entry
+                                or bool(row.get("outside_up_channel", False))
+                            )
+                            action = self._take_tp1(
+                                p, i, row, self.cfg.tp1_fraction,
+                                "TP1_PARTIAL_OUTSIDE_CHANNEL" if broke_outside else "TP1_PARTIAL_INSIDE_CHANNEL",
+                            )
+                elif p.let_run and d60 < level <= float(prev["d_60_10"]):
+                    action = self._close_all(p, i, float(row["close"]), "MACRO_ROTATION_EXIT")
+                if action is not None:
+                    return action
 
-                # C. Trail Remaining Runner after TP1 (tighter of ATR trail or 2-bar swing low)
-                if p.tp1_taken:
+                # C. Trail the rest: wide ATR trail when with-trend, else tighter of ATR / 2-bar swing low
+                if p.let_run:
+                    new_stop = p.peak_price - self.cfg.with_trend_trail_atr_mult * float(row["atr_14"])
+                    p.stop_price = max(p.stop_price, new_stop)
+                elif p.tp1_taken:
                     atr_trail = p.peak_price - self.cfg.runner_trail_atr_mult * float(row["atr_14"])
                     swing_trail = min(float(row["low"]), float(prev["low"])) - self.cfg.tick_size
                     new_stop = max(p.entry_price, max(atr_trail, swing_trail))
@@ -1360,37 +1559,42 @@ class HolyGrailQuadDivergence:
                     self.pos = None
                     return p.exit_reason
 
-                # B. First Profits: First 9-3 rotation <= 20 OUTSIDE the lower channel
-                if not p.tp1_taken and float(row["d_9_3"]) <= 20.0:
-                    broke_outside = (
-                        float(row["close"]) < p.channel_lower_at_entry
-                        or bool(row.get("outside_down_channel", False))
-                    )
-                    if broke_outside:
-                        cover_qty = max(1, int(p.shares * self.cfg.tp1_fraction))
-                        p.realized_pnl += (p.entry_price - float(row["close"])) * cover_qty
-                        p.shares -= cover_qty
-                        p.tp1_taken = True
-                        p.stop_price = min(p.stop_price, p.entry_price)
-                        if p.shares == 0:
-                            p.exit_idx = i
-                            p.exit_price = float(row["close"])
-                            p.exit_reason = "TP1_FULL_OUTSIDE_CHANNEL"
-                            self.closed.append(p)
-                            self.pos = None
-                        return "TP1_PARTIAL_OUTSIDE_CHANNEL"
-                    elif float(row["d_60_10"]) >= 75.0:
-                        # Trapped-in-channel fail-safe for Shorts
-                        p.realized_pnl += (p.entry_price - float(row["close"])) * p.shares
-                        p.exit_idx = i
-                        p.exit_price = float(row["close"])
-                        p.exit_reason = "TRAPPED_IN_CHANNEL_EXIT"
-                        self.closed.append(p)
-                        self.pos = None
-                        return "TRAPPED_IN_CHANNEL_EXIT"
+                # B. First profits / exit management (mirror of the long rules)
+                d9 = float(row["d_9_3"])
+                d60 = float(row["d_60_10"])
+                level = 100.0 - self.cfg.macro_rotation_level
+                action = None
+                if not p.tp1_taken:
+                    if p.let_run:
+                        if d60 <= level:
+                            action = self._take_tp1(p, i, row, self.cfg.tp1_fraction, "TP1_MACRO_ROTATION")
+                    elif d9 <= 20.0:
+                        regime = classify_exit_regime(row, prev, "SHORT", self.cfg.counter_trend_macro_max)
+                        if regime == "COUNTER_TREND":
+                            action = self._take_tp1(
+                                p, i, row, self.cfg.counter_trend_tp_fraction, "TP1_COUNTER_TREND_BOUNCE"
+                            )
+                        elif regime == "WITH_TREND":
+                            p.let_run = True
+                        else:
+                            broke_outside = (
+                                float(row["close"]) < p.channel_lower_at_entry
+                                or bool(row.get("outside_down_channel", False))
+                            )
+                            action = self._take_tp1(
+                                p, i, row, self.cfg.tp1_fraction,
+                                "TP1_PARTIAL_OUTSIDE_CHANNEL" if broke_outside else "TP1_PARTIAL_INSIDE_CHANNEL",
+                            )
+                elif p.let_run and d60 > level >= float(prev["d_60_10"]):
+                    action = self._close_all(p, i, float(row["close"]), "MACRO_ROTATION_EXIT")
+                if action is not None:
+                    return action
 
-                # C. Trail Remaining Runner after TP1 (tighter of ATR trail or 2-bar swing high)
-                if p.tp1_taken:
+                # C. Trail the rest: wide ATR trail when with-trend, else tighter of ATR / 2-bar swing high
+                if p.let_run:
+                    new_stop = p.trough_price + self.cfg.with_trend_trail_atr_mult * float(row["atr_14"])
+                    p.stop_price = min(p.stop_price, new_stop)
+                elif p.tp1_taken:
                     atr_trail = p.trough_price + self.cfg.runner_trail_atr_mult * float(row["atr_14"])
                     swing_trail = max(float(row["high"]), float(prev["high"])) + self.cfg.tick_size
                     new_stop = min(p.entry_price, min(atr_trail, swing_trail))

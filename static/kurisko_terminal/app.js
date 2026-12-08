@@ -66,10 +66,57 @@ const BT_EDGES = [
 ];
 
 // ============================================================================
+// TERMINAL API KEY — sent as X-API-Key on /api/live/* and as the first WS
+// message for live streams. Prompted once, kept in localStorage, re-prompted on 401.
+// ============================================================================
+
+const API_KEY_STORAGE = "gterminal.apiKey";
+let apiKeyDeclined = false;
+
+function getApiKey(interactive) {
+  let key = localStorage.getItem(API_KEY_STORAGE) || "";
+  if (!key && interactive) {
+    key = (window.prompt("G Terminal API key (TERMINAL_API_KEY in the root .env):") || "").trim();
+    if (key) {
+      localStorage.setItem(API_KEY_STORAGE, key);
+      apiKeyDeclined = false;
+    } else {
+      apiKeyDeclined = true;
+    }
+  }
+  return key;
+}
+
+function clearApiKey() {
+  localStorage.removeItem(API_KEY_STORAGE);
+}
+
+function lockedResponse() {
+  return new Response(JSON.stringify({ ok: false, locked: true, connected: false, error: "API key required", positions: [] }), {
+    status: 401,
+    headers: { "Content-Type": "application/json" },
+  });
+}
+
+// fetch() with X-API-Key. On 401 the stored key is dropped and (if interactive) the user is asked again once.
+async function authFetch(url, opts = {}, interactive = true) {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const key = getApiKey(interactive);
+    if (!key) return lockedResponse();
+    const res = await fetch(url, { ...opts, headers: { ...(opts.headers || {}), "X-API-Key": key } });
+    if (res.status !== 401) return res;
+    clearApiKey();
+  }
+  return lockedResponse();
+}
+
+// ============================================================================
 // INIT & API LOADING
 // ============================================================================
 
 async function init() {
+  const alchLink = document.getElementById("g-alchemist-link");
+  if (alchLink) alchLink.href = `${location.protocol}//${location.hostname}:8507`;
   STATE.btNodes = BT_NODES;
   STATE.btEdges = BT_EDGES;
   bindControls();
@@ -102,10 +149,10 @@ async function loadStrategiesList() {
   }
 }
 
-async function refreshPaperAccount() {
+async function refreshPaperAccount(interactive = false) {
   const el = document.getElementById("footer-paper-acct");
   try {
-    const res = await fetch("/api/live/account");
+    const res = await authFetch("/api/live/account", {}, interactive && !apiKeyDeclined);
     const acct = await res.json();
     updateAccountBanner(acct);
   } catch (err) {
@@ -117,7 +164,7 @@ function updateAccountBanner(acct) {
   const el = document.getElementById("footer-paper-acct");
   if (!el) return;
   if (!acct || !acct.connected) {
-    el.textContent = `PAPER ACCT: ${acct?.error ? "DISCONNECTED" : "OFFLINE"}`;
+    el.textContent = `PAPER ACCT: ${acct?.locked ? "LOCKED (API KEY)" : acct?.error || acct?.detail ? "DISCONNECTED" : "OFFLINE"}`;
     el.style.color = "var(--text-dim)";
     return;
   }
@@ -133,6 +180,12 @@ function setMode(newMode) {
       "ARM ALPACA PAPER AUTO-TRADING?\n\nWhen armed, fresh strategy signals on live bars will automatically submit real Alpaca PAPER orders."
     );
     if (!ok) return;
+    if (!getApiKey(true)) {
+      alert("Auto-trade needs the G Terminal API key.");
+      return;
+    }
+  } else if (newMode === "live_monitor" && !apiKeyDeclined) {
+    getApiKey(true); // optional: unlocks paper-account telemetry in the live stream
   }
   STATE.mode = newMode;
   document.querySelectorAll(".mode-btn").forEach((b) => b.classList.toggle("active", b.dataset.mode === newMode));
@@ -167,6 +220,22 @@ function connectLiveWebSocket() {
 
   const ws = new WebSocket(wsUrl);
   STATE.ws = ws;
+  ws.onopen = () => {
+    // The key travels in the first message, never in the URL / query string.
+    const key = getApiKey(false);
+    if (key) ws.send(JSON.stringify({ type: "auth", api_key: key }));
+  };
+  ws.onclose = (evt) => {
+    if (evt.code !== 4401 || STATE.ws !== ws) return;
+    STATE.ws = null;
+    clearApiKey();
+    if (STATE.mode === "live_auto" && getApiKey(true)) {
+      connectLiveWebSocket();
+    } else {
+      setMode("live_monitor");
+      pill.textContent = "AUTO-TRADE REFUSED: API KEY REJECTED";
+    }
+  };
   ws.onmessage = (evt) => {
     const msg = JSON.parse(evt.data);
     if (msg.account) updateAccountBanner(msg.account);
@@ -194,7 +263,7 @@ async function submitManualOrder(side) {
   const pill = document.getElementById("pb-action-pill");
   pill.textContent = `SENDING PAPER ${side.toUpperCase()}...`;
   try {
-    const res = await fetch("/api/live/order", {
+    const res = await authFetch("/api/live/order", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ ticker: STATE.ticker, side, qty }),
@@ -204,7 +273,7 @@ async function submitManualOrder(side) {
       pill.textContent = `PAPER ${json.order.status}: ${json.order.symbol}`;
       refreshPaperAccount();
     } else {
-      pill.textContent = `ORDER ERR: ${json.error}`;
+      pill.textContent = `ORDER ERR: ${json.error || json.detail}`;
     }
   } catch (err) {
     pill.textContent = "ORDER FAILED";

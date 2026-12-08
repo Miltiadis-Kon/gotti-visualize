@@ -1,7 +1,7 @@
 """
 Unit tests for John Kurisko's Quad Rotation Scalping Framework.
 Verifies stochastic math, Super Signal 4-stage state machine (Long & Short),
-20/20 Bull Flag + 40,4 strength grading, Bear Flag Short, and Mandatory Exit Rule.
+20/20 Bull Flag + 40,4 strength grading, Bear Flag Short, and the Setup 3 exit rules.
 """
 
 import os
@@ -23,6 +23,7 @@ from strategies.kurisko_quad_rotation import (
     evaluate_bull_flag_2020,
     evaluate_bear_flag_short,
     check_mandatory_long_exit,
+    classify_exit_regime,
     _spy_regime_at,
     _sentiment_allows,
     HolyGrailConfig,
@@ -160,8 +161,8 @@ def test_bull_flag_2020_strong_and_weak_grading():
     # 6 impulse bars expanding +1.2 (> 1.5 * 0.5 ATR) above ema_20
     for i in range(6):
         rows.append(_make_row(high=101.2, low=100.2, close=101.0, d_fast=80.0 - i * 10, d_med2=85.0, d_macro=88.0, ema_20=100.0, ema_50=98.5, atr_14=0.5))
-    # Trigger bar: low touches 20 EMA, close holds >= 20 EMA, d_fast <= 20, d_macro >= 85, d_med2 >= 80
-    rows.append(_make_row(high=100.4, low=100.05, close=100.15, d_fast=18.0, d_med2=84.0, d_macro=88.0, ema_20=100.0, ema_50=98.5, atr_14=0.5))
+    # Trigger bar: low touches 20 EMA, close above 50 EMA, d_fast <= 20, d_macro >= 90, d_med2 >= 80
+    rows.append(_make_row(high=100.4, low=100.05, close=100.15, d_fast=18.0, d_med2=84.0, d_macro=92.0, ema_20=100.0, ema_50=98.5, atr_14=0.5))
     df_win = pd.DataFrame(rows)
 
     sig_strong = evaluate_bull_flag_2020(df_win, cfg)
@@ -180,11 +181,19 @@ def test_bull_flag_2020_strong_and_weak_grading():
 
 def test_bear_flag_and_mandatory_exit_rule():
     cfg = KuriskoConfig()
-    # Mandatory Exit Rule: D_fast >= 80 while D_macro <= 25
-    row_exit = _make_row(d_fast=82.0, d_macro=18.0)
+    # Downtrend bounce: below 200 EMA, 9,3 >= 80, 60,10 under 30, price under the 20/50 EMA
+    row_exit = _make_row(close=100.0, d_fast=82.0, d_macro=28.0, ema_20=99.8, ema_50=100.6, ema_200=103.0)
     assert check_mandatory_long_exit(row_exit, cfg) is True
-    row_safe = _make_row(d_fast=82.0, d_macro=55.0)
+    assert classify_exit_regime(row_exit, None, "LONG") == "COUNTER_TREND"
+    # 60,10 above 30 but still falling also counts
+    row_fall = _make_row(close=100.0, d_fast=82.0, d_macro=45.0, ema_20=99.8, ema_50=100.6, ema_200=103.0)
+    row_prev = _make_row(close=100.0, d_fast=70.0, d_macro=50.0, ema_20=99.8, ema_50=100.6, ema_200=103.0)
+    assert check_mandatory_long_exit(row_fall, cfg) is False
+    assert check_mandatory_long_exit(row_fall, cfg, row_prev) is True
+    # Not a downtrend: above the 200 EMA and VWAP -> let it play out
+    row_safe = _make_row(close=100.0, d_fast=82.0, d_macro=18.0, ema_200=95.0, vwap=99.0)
     assert check_mandatory_long_exit(row_safe, cfg) is False
+    assert classify_exit_regime(row_safe, None, "LONG") == "WITH_TREND"
 
     # Bear Flag Short: Close < EMA_200, D_macro <= 20, D_fast rotates >= 80, price <= EMA_20
     rows = [_make_row(high=94.2, low=93.5, close=93.8, d_fast=65.0, d_med2=15.0, d_macro=14.0, ema_20=94.0, ema_200=98.0, atr_14=0.5) for _ in range(5)]
@@ -391,8 +400,11 @@ def test_holy_grail_short_mirror_sequence():
     assert pos.realized_pnl > 0
 
 
-def test_holy_grail_short_trapped_in_channel_failsafe():
-    """Verifies immediate exit if 9,3 hits <= 20 while still trapped inside upward channel and 60,10 >= 75."""
+def test_holy_grail_short_counter_trend_takes_profit_and_breakeven():
+    """
+    Setup 3 mirror: short inside an uptrend (above 200 EMA, 60,10 >= 70, price above the 20/50 EMA).
+    When the 9,3 reaches 20 it is only a dip: take profits and move the stop to breakeven on the rest.
+    """
     engine = HolyGrailQuadDivergence(HolyGrailConfig(tick_size=0.25, equity_atr_stop_mult=0.0))
 
     bars = [
@@ -404,14 +416,78 @@ def test_holy_grail_short_trapped_in_channel_failsafe():
         _make_bar(100.0, 100.1, 99.2, 99.25, 74, 73, 75, 76, 100.8, 98.0, in_up_channel=True),
         _make_bar(99.25, 99.3, 98.4, 98.5, 18, 40, 65, 78, 101.0, 98.0, in_up_channel=True),
     ]
+    bars[6]["ema_200"] = 95.0
+    bars[6]["ema_50"] = 97.0
+    bars[6]["ema_20"] = 98.8
 
     events = _run_sequence(engine, bars)
     assert events == [
         (5, "HOLY_GRAIL_SHORT_ENTRY"),
-        (6, "TRAPPED_IN_CHANNEL_EXIT"),
+        (6, "TP1_COUNTER_TREND_BOUNCE"),
     ]
-    assert engine.pos is None
-    assert engine.closed[0].exit_reason == "TRAPPED_IN_CHANNEL_EXIT"
+    assert engine.pos is not None
+    assert engine.pos.tp1_taken is True
+    assert engine.pos.stop_price <= engine.pos.entry_price  # stop moved to breakeven
+    assert engine.pos.realized_pnl > 0
+
+
+def test_holy_grail_long_with_trend_exits_on_60_10_rotation():
+    """
+    Setup 3: not a downtrend (price above the 200 EMA and VWAP) -> no 9,3 profit-taking;
+    wider trail, first profits when the 60,10 rotates to 80, out when it rolls back under.
+    """
+    cfg = HolyGrailConfig(tick_size=0.25, stop_ticks=2, equity_atr_stop_mult=0.0)
+    engine = HolyGrailQuadDivergence(cfg)
+
+    bars = [
+        _make_bar(102.0, 102.5, 101.5, 101.8, 35, 38, 40, 42, 103.5, 100.5, in_down_channel=True),
+        _make_bar(101.8, 102.0, 101.0, 101.2, 25, 28, 30, 32, 103.2, 100.2, in_down_channel=True),
+        _make_bar(101.2, 101.3, 100.0, 100.2, 12, 15, 18, 19, 102.8, 99.8, in_down_channel=True),
+        _make_bar(100.2, 101.0, 100.2, 100.9, 28, 22, 20, 21, 102.5, 99.6, in_down_channel=True),
+        _make_bar(100.9, 100.9, 99.75, 100.0, 22, 24, 22, 23, 102.2, 99.4, in_down_channel=True),
+        _make_bar(100.0, 100.8, 99.9, 100.75, 26, 27, 25, 26, 102.0, 99.2, in_down_channel=True),
+        _make_bar(100.8, 103.0, 100.8, 102.8, 84, 72, 55, 45, 101.8, 99.0, outside_up_channel=True),
+        _make_bar(102.8, 104.0, 102.6, 103.8, 88, 80, 65, 55, 102.0, 99.2, outside_up_channel=True),
+        _make_bar(103.8, 104.5, 103.6, 104.3, 90, 85, 75, 82, 102.2, 99.4, outside_up_channel=True),
+        _make_bar(104.3, 104.6, 103.9, 104.0, 70, 75, 72, 76, 102.4, 99.6, outside_up_channel=True),
+    ]
+    bars[6]["ema_200"] = 99.0
+    bars[6]["vwap"] = 100.5
+
+    events = _run_sequence(engine, bars)
+    assert events == [
+        (5, "HOLY_GRAIL_LONG_ENTRY"),
+        (8, "TP1_MACRO_ROTATION"),
+        (9, "MACRO_ROTATION_EXIT"),
+    ]
+    pos = engine.closed[0]
+    assert pos.let_run is True
+    assert pos.realized_pnl > 0
+
+
+def test_bull_flag_2020_either_trigger_first_touch_only():
+    cfg = KuriskoConfig(flag_impulse_bars=5, flag_impulse_atr_mult=1.5)
+    pole = [
+        _make_row(high=101.2, low=100.6, close=101.0, d_fast=80.0 - i * 8, d_med2=85.0, d_macro=91.0, ema_20=100.0, ema_50=98.5, atr_14=0.5)
+        for i in range(6)
+    ]
+    # 9,3 touches 20 while price is still above the 20 EMA -> entry (whichever comes first)
+    stoch_first = _make_row(high=100.9, low=100.5, close=100.6, d_fast=19.0, d_med2=84.0, d_macro=91.0, ema_20=100.0, ema_50=98.5, atr_14=0.5)
+    sig = evaluate_bull_flag_2020(pd.DataFrame(pole + [stoch_first]), cfg)
+    assert sig is not None and sig.strength == "A+"
+
+    # Price touches the 20 EMA before the 9,3 reaches 20 -> entry
+    ema_first = _make_row(high=100.6, low=100.05, close=100.2, d_fast=35.0, d_med2=84.0, d_macro=91.0, ema_20=100.0, ema_50=98.5, atr_14=0.5)
+    assert evaluate_bull_flag_2020(pd.DataFrame(pole + [ema_first]), cfg) is not None
+
+    # Second bar of the same pullback does not re-trigger
+    again = _make_row(high=100.4, low=100.0, close=100.1, d_fast=15.0, d_med2=84.0, d_macro=91.0, ema_20=100.0, ema_50=98.5, atr_14=0.5)
+    assert evaluate_bull_flag_2020(pd.DataFrame(pole[1:] + [ema_first, again]), cfg) is None
+
+    # 60,10 not embedded (< 85) -> no trade
+    weak = stoch_first.copy()
+    weak["d_macro"] = 82.0
+    assert evaluate_bull_flag_2020(pd.DataFrame(pole + [weak]), cfg) is None
 
 
 def test_add_organized_channel_features_both_directions():

@@ -1,176 +1,101 @@
-# Welcome to Gotti - Visualizer
+# gotti-visualize
 
-This repository is to be used alongside **stock-alchemist**. It provides the FastAPI backend and chart visualizations, and shares a MySQL database with stock-alchemist for inter-service communication.
+Trading execution, strategy research and chart visualisation for the Gotti ecosystem.
+It shares the MySQL `gotti` schema with `gotti-backend` and `stock-alchemist`, and is
+normally run by the **root** `E:\repos\docker-compose.yml` (there is no compose file in
+this repo).
 
-![Visualization Example](AAPL_2024-09-21_15-57-59.png)
+## Entry points
 
-##  Docker Setup (Recommended — runs 24/7)
+| Entry point | What it is | Port | Compose service |
+|---|---|---|---|
+| `api.py` | FastAPI chart API: OHLCV, key levels, backtest simulation, risk calculator, Strategy Hub page (`/plots/strategies.html`), `/health` | 8000 | `gotti-visualize` |
+| `kurisko_terminal_server.py` | **G Terminal**: multi-strategy behaviour-tree replay, historic backtests, live stream and Alpaca **paper** auto-trading (`static/kurisko_terminal/`), `/health` | 8506 | `g-terminal` |
+| `services/live_news_trader_service.py` | 24/7 live/paper news trader daemon (Lumibot + Alpaca) | — | `live-news-trader` |
+| `app_backtest.py` | Streamlit backtest runner (manual tool) | 8501 | — |
+| `app_kurisko_engine.py` | Streamlit Kurisko Quad visualiser (manual tool) | 8501 | — |
 
-Both `gotti-visualize` and `stock-alchemist` run together from this directory.
+Strategy code lives in `strategies/`; `strategy_engine_registry.py` adapts the 16
+strategies shown in G Terminal into one causal bar-by-bar engine. (`strategies/signal_therory/`
+is spelled that way in import paths; it is intentionally not renamed.)
 
-### Prerequisites
-- [Docker Desktop for Windows](https://www.docker.com/products/docker-desktop/)
+## Configuration: the root `.env`
 
-### Steps
+All config lives in **one** file, `E:\repos\.env` (key names in `E:\repos\.env.example`).
+Do not create a `.env` in this repo.
+
+- In Docker the root compose injects it (`env_file: ./.env`), sets `DB_HOST=mysql`, and
+  maps `VISUALIZE_ALPACA_API_KEY/SECRET -> ALPACA_API_KEY/SECRET` and
+  `VISUALIZE_GEMINI_MODEL -> GEMINI_MODEL`.
+- On the host, `gotti_env.py` loads `$GOTTI_ENV_FILE` if set, otherwise the first `.env`
+  found walking up from this repo (i.e. `E:\repos\.env`). It never overrides variables that
+  are already set. Code prefers `VISUALIZE_ALPACA_API_KEY` over `ALPACA_API_KEY`.
+- `DB_PASSWORD` has no default; a missing value is a clear startup/connection error.
+
+Keys this repo needs: `DB_*`, `VISUALIZE_ALPACA_API_KEY/SECRET`, `TERMINAL_API_KEY`,
+`INTERNAL_SERVICE_TOKEN`, plus the live trader's `ALPACA_KEY_LVL*`, `TELEGRAM_*` and `GEMINI_*`.
+
+## Security
+
+- **G Terminal**: every `/api/live/*` route needs header `X-API-Key: <TERMINAL_API_KEY>`.
+  `/ws/live?auto_trade=true` needs the same key as the first WebSocket message
+  `{"type": "auth", "api_key": "..."}` or as the `Sec-WebSocket-Protocol` value (never in the
+  query string). If `TERMINAL_API_KEY` is unset these endpoints refuse every request. The web
+  UI asks for the key once and keeps it in the browser's localStorage.
+- **API**: `/db-data` needs `X-API-Key: <INTERNAL_SERVICE_TOKEN>`.
+- CORS is limited to localhost origins (plus the team NordLayer gateway for the API).
+- Compose binds every port to `${BIND_HOST:-127.0.0.1}`.
+
+## Running
+
+Docker (from `E:\repos`):
 
 ```powershell
-# 1. Clone both repos side-by-side into the same parent folder
-git clone <gotti-visualize-url>
-git clone <stock-alchemist-url>
-
-# 2. Enter gotti-visualize
-cd gotti-visualize
-
-# 3. Set up your environment variables
-copy .env.example .env
-# Edit .env and fill in DB_PASSWORD, API keys, etc.
-
-# 4. Start the entire ecosystem
-docker compose up -d --build
+docker compose up -d --build gotti-visualize g-terminal live-news-trader
+docker compose logs -f g-terminal
 ```
 
-### Services
+The compose file mounts this repo at `/app` for all three services, logs at `/app/logs`
+(g-terminal additionally reads saved trade logs from `/app/db_logs`).
 
-| Service | URL | Description |
-|---|---|---|
-| `gotti-api` | http://localhost:8000 | FastAPI — charts, key levels, DB browser |
-| `gotti-api` docs | http://localhost:8000/docs | Swagger UI |
-| `stock-alchemist` | http://localhost:8080 | Analysis engine + health |
-| `mysql` | localhost:3306 | Shared database (internal only) |
-
-### Useful commands
+Host (venv in this folder):
 
 ```powershell
-docker compose ps                    # check all services are healthy
-docker compose logs -f gotti-api     # stream gotti-api logs
-docker compose logs -f stock-alchemist
-docker compose down                  # stop everything (data persisted in volume)
-docker compose down -v               # stop + wipe database volume
+.\venv\Scripts\python.exe -m uvicorn api:app --host 127.0.0.1 --port 8000
+.\venv\Scripts\python.exe -m uvicorn kurisko_terminal_server:app --host 127.0.0.1 --port 8506
+.\venv\Scripts\streamlit.exe run app_backtest.py
+.\venv\Scripts\streamlit.exe run app_kurisko_engine.py
 ```
 
-### Overview
+Do not start `services/live_news_trader_service.py` on the host while the
+`live-news-trader` container is running: both would trade the same account.
 
-The project is quite simple and has the following file structure
+## Install & test
 
-```none
-gotti-visualize/
-├── data/
-├── indicators/
-│   ├── data_processing.py
-│   ├── indicator_calculations.py
-│   └── visualization.py
-├── tests/
-│   ├── test_data_processing.py
-│   ├── test_indicator_calculations.py
-│   └── test_visualization.py
-├── main.py
-└── requirements.txt
+```powershell
+python -m venv venv
+.\venv\Scripts\pip.exe install -r requirements.txt
+.\venv\Scripts\python.exe -m pytest tests
 ```
 
-### Setup
+`requirements.txt` is a pinned `pip freeze` (UTF-8) without Windows-only packages, so the
+same file installs in the Linux Docker image.
 
-TA-LIB has been added to the project!! This means that numpy and pandas had to be downgraded as well!!
-To install :
+## Fibonacci level columns
 
-1. Create conda env.
+| Column | Fib level |
+|---|---|
+| fib_0 | 0% |
+| fib_236 | 23.6% |
+| fib_382 | 38.2% |
+| fib_500 | 50% |
+| fib_618 | 61.8% |
+| fib_786 | 78.6% |
+| fib_1000 | 100% |
 
-```bash
-conda create --name gotti python=3.12
-conda activate 
-```
+Downtrend patterns: `fib_0` = low, `fib_1000` = high. Uptrend patterns: `fib_0` = high,
+`fib_1000` = low.
 
- 2. Install TALIB.
+## License
 
-```python
-conda install -c conda-forge libta-lib
-conda install -c conda-forge ta-lib
-```
-
-3. Install requirements.
-
-```python
-cd path/to/project
-pip install -r requirements.txt
-```
-
-### Common errors and workarounds
-
-1. **Numpy and Pandas version conflict**
-Downgrade numpy and pandas respectively
-
-    ```python
-    pip install "pandas<2.2.1" --force-reinstall 
-    pip install "numpy<2.0.0" --force-reinstall 
-    ```
-2. **TA-LIB library missing**
-For all TA-LIB related problems refer here: https://github.com/ta-lib/ta-lib-python
-Or here : https://github.com/TA-Lib/ta-lib
-
-### IMPORTANT
-
-This repo might be used in the future **ONLY** to generate, preproccess and visualize data.
-A new repo will be created to implement further data processing and machine learning models.
-This is to ensure that the project remains clean, easy to understand and most important, beacuase numpy and pandas had to be downgraded to install TA-LIB.
-
-### Visualisation
-
-An oversimplified UI has been added to preview all sectors and all tickers registered under NASDAQ.
-Volume and Market Cap filters have been applied to reduce cluttering and non-tradable (by my decision) symbols.To view simply run
-
-```bash
-cd .\data\
-python app.py
-```
-
-And then proceed to
-
-```bash
-http://localhost:port/dashboard/
-```
-
-NOTE : Replace localhost:port with given parameters
-
-### Contribution
-
-We welcome contributions to this project! To contribute, please follow these steps:
-
-1. **Fork the repository** to your own GitHub account.
-2. **Clone the forked repository** to your local machine.
-3. **Create a new branch** for your feature or bug fix:
-
-    ```bash
-    git checkout -b feature-name
-    ```
-
-4. **Make your changes** and commit them with clear and concise messages.
-5. **Push your changes** to your forked repository:
-
-    ```bash
-    git push origin feature-name
-    ```
-
-6. **Create a pull request** from your branch to the main repository.
-
-Please ensure your code adheres to the project's coding standards and includes appropriate tests.
-
-### License
-
-This project is licensed under the MIT License. See the [LICENSE](LICENSE) file for more details.
-
-
-
-### Fibonacci levels 
-Column	Fib Level
-fib_0	0%
-fib_236	23.6%
-fib_382	38.2%
-fib_500	50%
-fib_618	61.8%
-fib_786	78.6%
-fib_1000	100%
-For downtrend patterns (e.g., row 0: NVDA $169.54-$212.18), fib_0 = low price (169.54) and fib_1000 = high price (212.18), with retracement levels ascending between them.
-
-For uptrend patterns (e.g., row 7: $169.54-$193.63), fib_0 = high price (193.63) and fib_1000 = low price (169.54), with retracement levels descending.
-
-The entry_price matches fib_618 and stop_loss matches fib_786 as expected. All 11 trade setups have a risk_reward of 3.68.
-
+MIT, see [LICENSE](LICENSE).

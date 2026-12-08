@@ -23,6 +23,11 @@ RUN pip install uv && uv pip install --system --no-cache -r requirements.txt
 # Copy application source
 COPY . .
 
+# Run as an unprivileged user (compose bind-mounts the repo at /app; Docker Desktop
+# Windows bind mounts stay writable for any uid, so logs/ and state files still work)
+RUN useradd --create-home --uid 1000 app && mkdir -p /app/logs && chown -R app:app /app
+USER app
+
 # FastAPI / uvicorn port
 EXPOSE 8000
 

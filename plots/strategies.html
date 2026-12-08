@@ -589,6 +589,9 @@
                     const tables = res.data?.tables || [];
                     document.getElementById('db-status-badge-text').textContent = `MySQL Connected · ${tables.length} Tables`;
                     renderDBPanel(res.data);
+                } else if (resp.status === 401 || resp.status === 503) {
+                    // /db-data is internal-only (X-API-Key = INTERNAL_SERVICE_TOKEN)
+                    document.getElementById('db-status-badge-text').textContent = 'MySQL · internal only';
                 } else {
                     document.getElementById('db-status-badge-text').textContent = 'MySQL Offline';
                 }

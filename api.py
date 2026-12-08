@@ -1,13 +1,16 @@
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Depends, Header
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
+import hmac
 import os
 import sys
 from datetime import datetime, timedelta
 from typing import Optional
-from dotenv import load_dotenv
 
-load_dotenv()
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from gotti_env import load_gotti_env, db_params
+
+load_gotti_env()
 
 try:
     import pymysql
@@ -17,26 +20,33 @@ except ImportError:
 
 app = FastAPI(title="Gotti Chart API")
 
-# Allow the HTML page to call this API (VPN, localhost, NordLayer domain)
+# Browser origins allowed to call this API: localhost and the team's own NordLayer
+# gateway only (no blanket private-IP ranges, no other NordLayer tenants, no cookies).
 ALLOWED_ORIGIN_REGEX = (
     r"^https?://("
     r"localhost|"
     r"127\.0\.0\.1|"
-    r"10\.\d{1,3}\.\d{1,3}\.\d{1,3}|"
-    r"172\.(1[6-9]|2\d|3[0-1])\.\d{1,3}\.\d{1,3}|"
-    r"192\.168\.\d{1,3}\.\d{1,3}|"
-    r".*\.dufercohellasgr\.nordlayerconnect\.net|"
-    r".*\.nordlayerconnect\.net"
+    r"\[::1\]|"
+    r"[a-z0-9-]+\.dufercohellasgr\.nordlayerconnect\.net"
     r")(:\d+)?$"
 )
 
 app.add_middleware(
     CORSMiddleware,
     allow_origin_regex=ALLOWED_ORIGIN_REGEX,
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_credentials=False,
+    allow_methods=["GET", "POST"],
+    allow_headers=["Content-Type", "X-API-Key"],
 )
+
+
+def require_internal_token(x_api_key: Optional[str] = Header(None, alias="X-API-Key")) -> None:
+    """Internal/admin routes: X-API-Key must equal INTERNAL_SERVICE_TOKEN (fails closed if unset)."""
+    expected = os.getenv("INTERNAL_SERVICE_TOKEN", "")
+    if not expected:
+        raise HTTPException(status_code=503, detail="INTERNAL_SERVICE_TOKEN is not configured")
+    if not x_api_key or not hmac.compare_digest(x_api_key.encode("utf-8"), expected.encode("utf-8")):
+        raise HTTPException(status_code=401, detail="Invalid or missing X-API-Key")
 
 # Serve the plots directory (HTML chart) as static files at /plots
 from fastapi.staticfiles import StaticFiles
@@ -80,20 +90,13 @@ def get_db_connection():
     if not HAS_DB:
         return None
     try:
-        connection = pymysql.connect(
-            host=os.getenv("DB_HOST", "localhost"),
-            port=int(os.getenv("DB_PORT", 3306)),
-            user=os.getenv("DB_USERNAME", "root"),
-            password=os.getenv("DB_PASSWORD", ""),
-            database=os.getenv("DB_DATABASE", "gotti"),
-            cursorclass=pymysql.cursors.DictCursor,
-        )
+        connection = pymysql.connect(**db_params(), cursorclass=pymysql.cursors.DictCursor)
         return connection
     except Exception as e:
         print(f"Error connecting to database: {e}")
         return None
 
-@app.get("/db-data")
+@app.get("/db-data", dependencies=[Depends(require_internal_token)])
 def get_db_data():
     """Browse the shared local MySQL database (written by stock-alchemist)."""
     conn = get_db_connection()

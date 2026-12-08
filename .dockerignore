@@ -2,11 +2,17 @@
 .git/
 .gitignore
 
+# Secrets: config comes from the root E:\repos\.env via docker-compose env_file
+.env
+.env.*
+!.env.example
+
 # Virtual environments
 venv/
 .venv/
 .conda/
 ENV/
+node_modules/
 
 # IDE / editor
 .vscode/
@@ -17,19 +23,19 @@ ENV/
 __pycache__/
 *.py[cod]
 *.egg-info/
+.pytest_cache/
 
-# Outputs & logs
+# Outputs, logs & generated data (plots/ is CODE and must stay in the image)
 logs/
-plots/
+db_logs/
+graphify-out/
+cloud/
 *.png
 *.log
 
 # Notebooks
 *.ipynb
 .ipynb_checkpoints/
-
-# Secrets
-.env
 
 # Docker files (no need to nest)
 Dockerfile
@@ -39,6 +45,6 @@ docker-compose.yml
 # Misc
 LICENSE
 README.md
-BACKTESTING_ARCHITECTURE.md
 install_deps.bat
 tests/
+.live_trader.lock

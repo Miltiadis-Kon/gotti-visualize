@@ -2,12 +2,16 @@
 .SYNOPSIS
     Launches the Gotti Live News Trader Service.
 .DESCRIPTION
-    Runs News_LiquiditySweep and MarketReactor (Fade Mode) continuously with
-    Lumibot and Alpaca, ingesting live feedback from MySQL signals.
+    Runs the live news strategies continuously against the three Alpaca ETF-tier accounts.
+    Config is read from the single root env file (E:\repos\.env, found automatically by walking
+    up from the repo; set GOTTI_ENV_FILE to override). The service refuses to start while another
+    instance (for example the Docker live-news-trader container) holds the gotti_live_trader lock.
+    --mode live additionally requires the environment variable ALLOW_LIVE_TRADING=1.
 .EXAMPLE
     .\run_live_trader.ps1 -Mode paper
     .\run_live_trader.ps1 -DryRun
     .\run_live_trader.ps1 -Once
+    .\run_live_trader.ps1 -Strategies "News_LiquiditySweep,MarketReactor_Fade,L1_IntelligentInvestor"
 #>
 param (
     [ValidateSet("paper", "live")]
@@ -15,11 +19,10 @@ param (
 
     [switch]$DryRun,
 
-    [int]$PollInterval = 20,
-
     [switch]$Once,
 
-    [string]$Strategies = "News_LiquiditySweep,MarketReactor_Fade"
+    # Same default as the service / docker-compose. L1_IntelligentInvestor is opt-in.
+    [string]$Strategies = "News_LiquiditySweep,MarketReactor_Fade,ZedStrategy_Institutional,MarketOpen_Catalyst"
 )
 
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -30,7 +33,7 @@ if (-not (Test-Path $PythonExe)) {
     $PythonExe = "python"
 }
 
-$Arguments = @("services\live_news_trader_service.py", "--mode", $Mode, "--poll-interval", $PollInterval, "--strategies", $Strategies)
+$Arguments = @("services\live_news_trader_service.py", "--mode", $Mode, "--strategies", $Strategies)
 
 if ($DryRun) {
     $Arguments += "--dry-run"
@@ -42,7 +45,8 @@ if ($Once) {
 
 Write-Host "=========================================================================" -ForegroundColor Cyan
 Write-Host " Starting Gotti Live News Trader Service" -ForegroundColor Green
-Write-Host " Mode: $Mode | Poll Interval: ${PollInterval}s | Strategies: $Strategies" -ForegroundColor Yellow
+Write-Host " Mode: $Mode | Strategies: $Strategies" -ForegroundColor Yellow
 Write-Host "=========================================================================" -ForegroundColor Cyan
 
 & $PythonExe $Arguments
+exit $LASTEXITCODE

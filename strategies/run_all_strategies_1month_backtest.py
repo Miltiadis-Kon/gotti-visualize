@@ -17,15 +17,15 @@ import sys
 from datetime import datetime, timedelta
 from typing import Dict, List, Any
 
-import numpy as np
 import pandas as pd
-from dotenv import load_dotenv
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if BASE_DIR not in sys.path:
     sys.path.insert(0, BASE_DIR)
 
-load_dotenv(os.path.join(BASE_DIR, ".env"))
+from gotti_env import load_gotti_env, alpaca_keys
+
+load_gotti_env()
 
 from alpaca.data.historical import StockHistoricalDataClient
 from alpaca.data.requests import StockBarsRequest
@@ -43,8 +43,7 @@ def main(days: int = 21, tf: str = "1m", base_risk: float = 250.0, initial_capit
     print(f" G TERMINAL — 1-MONTH ALL-STRATEGIES BACKTEST ({', '.join(TICKERS)} | {tf.upper()} | 1R=${base_risk:.0f})")
     print("=" * 112)
 
-    api_key = os.getenv("ALPACA_API_KEY") or os.getenv("APCA_API_KEY_PAPER")
-    api_secret = os.getenv("ALPACA_API_SECRET") or os.getenv("APCA_API_SECRET_KEY_PAPER")
+    api_key, api_secret = alpaca_keys()
     client = StockHistoricalDataClient(api_key, api_secret)
 
     end_dt = datetime.now() - timedelta(minutes=16)
@@ -83,7 +82,7 @@ def main(days: int = 21, tf: str = "1m", base_risk: float = 250.0, initial_capit
         ind_by_ticker[tkr] = enrich_all_indicators(sub)
         print(f"      {tkr:5s}: {len(sub):6d} 1m bars ready")
 
-    # Run all 9 strategies using the exact G TERMINAL `_dispatch_strategy` engine
+    # Run every catalog strategy using the exact G TERMINAL `_dispatch_strategy` engine
     print(f"\n[3/3] Backtesting all {len(STRATEGY_CATALOG)} strategies with exact Replay-parity engine...")
     os.makedirs(LOGS_DIR, exist_ok=True)
     summary_rows: List[Dict[str, Any]] = []

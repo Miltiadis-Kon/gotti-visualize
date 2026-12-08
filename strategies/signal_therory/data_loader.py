@@ -16,32 +16,26 @@ Queries the local MySQL `gotti` institutional LSEG warehouse (`candles`,
 from __future__ import annotations
 
 import os
+import sys
 import random
 from typing import Any, Dict, List, Optional
 
-import numpy as np
 import pandas as pd
 import pymysql
-from dotenv import load_dotenv
 
-from plots.mysql_candle_feed import candle_feed
-from strategies.signal_therory.base import resample_ohlcv
+_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
 
-load_dotenv()
-for _env_p in ["E:/repos/gotti-visualize/.env", "E:/repos/gotti-backend/.env", ".env"]:
-    if os.path.exists(_env_p):
-        load_dotenv(_env_p)
+from gotti_env import load_gotti_env, alpaca_keys, db_params  # noqa: E402
+from plots.mysql_candle_feed import candle_feed  # noqa: E402
+from strategies.signal_therory.base import resample_ohlcv  # noqa: E402
+
+load_gotti_env()
 
 
 def get_gotti_db_connection():
-    return pymysql.connect(
-        host=os.getenv("DB_HOST", "127.0.0.1"),
-        port=int(os.getenv("DB_PORT", "3306")),
-        user=os.getenv("DB_USER", os.getenv("DB_USERNAME", "root")),
-        password=os.getenv("DB_PASSWORD", ""),
-        database=os.getenv("DB_NAME", os.getenv("DB_DATABASE", "gotti")),
-        connect_timeout=8,
-    )
+    return pymysql.connect(**db_params(), connect_timeout=8)
 
 
 def sample_random_db_tickers(
@@ -286,8 +280,7 @@ def load_macro_reference_series(timeframe: str = "5m") -> Tuple[pd.Series, pd.Se
                 from alpaca.data.requests import StockBarsRequest
                 from alpaca.data.timeframe import TimeFrame, TimeFrameUnit
 
-                ak = os.getenv("ALPACA_API_KEY") or os.getenv("APCA_API_KEY_PAPER")
-                asec = os.getenv("ALPACA_API_SECRET") or os.getenv("APCA_API_SECRET_KEY_PAPER")
+                ak, asec = alpaca_keys(legacy_fallback=True)
                 if ak and asec:
                     client = StockHistoricalDataClient(ak, asec)
                     end_vxx = s_vxn.index[0].to_pydatetime() if not s_vxn.empty else nasdaq_s.index[-1].to_pydatetime()

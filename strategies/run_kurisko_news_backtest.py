@@ -23,13 +23,14 @@ from typing import Dict, List, Tuple, Any, Optional
 import numpy as np
 import pandas as pd
 import pymysql
-from dotenv import load_dotenv
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if BASE_DIR not in sys.path:
     sys.path.insert(0, BASE_DIR)
 
-load_dotenv(os.path.join(BASE_DIR, ".env"))
+from gotti_env import load_gotti_env, alpaca_keys, db_params
+
+load_gotti_env()
 
 from alpaca.data.historical import StockHistoricalDataClient
 from alpaca.data.requests import StockBarsRequest
@@ -43,21 +44,13 @@ from strategies.kurisko_quad_rotation import (
 
 
 def get_mysql_conn():
-    return pymysql.connect(
-        host=os.getenv("DB_HOST", "127.0.0.1"),
-        port=int(os.getenv("DB_PORT", "3306")),
-        user=os.getenv("DB_USER", "root"),
-        password=os.getenv("DB_PASSWORD", ""),
-        database=os.getenv("DB_NAME", "gotti"),
-        connect_timeout=10,
-    )
+    return pymysql.connect(**db_params(), connect_timeout=10)
 
 
 def get_alpaca_client() -> StockHistoricalDataClient:
-    api_key = os.getenv("ALPACA_API_KEY") or os.getenv("APCA_API_KEY_PAPER")
-    api_secret = os.getenv("ALPACA_API_SECRET") or os.getenv("APCA_API_SECRET_KEY_PAPER")
+    api_key, api_secret = alpaca_keys()
     if not api_key or not api_secret:
-        raise RuntimeError("Missing Alpaca API credentials in .env")
+        raise RuntimeError("Missing Alpaca API credentials (VISUALIZE_ALPACA_API_KEY/SECRET in the root .env)")
     return StockHistoricalDataClient(api_key, api_secret)
 
 
@@ -391,8 +384,8 @@ def main():
                 continue
             df_tf = resample_bars(df1, rule)
             if len(df_tf) >= min_total_bars:
-                ind_map[sym] = compute_kurisko_indicators(df_tf, macro_k_smooth=10)
-        spy_ind = compute_kurisko_indicators(resample_bars(bars_1m["SPY"], rule), macro_k_smooth=10)
+                ind_map[sym] = compute_kurisko_indicators(df_tf, macro_k_smooth=1)
+        spy_ind = compute_kurisko_indicators(resample_bars(bars_1m["SPY"], rule), macro_k_smooth=1)
         ind_cache[tf_label] = (ind_map, spy_ind)
 
         cfg_v2 = KuriskoConfig.v2(fixed_risk_dollars=args.risk_dollars, slippage_bps=2.0)

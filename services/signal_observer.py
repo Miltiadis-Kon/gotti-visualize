@@ -31,7 +31,6 @@ from datetime import datetime, timedelta
 from typing import Dict, Optional, Callable, Any, Set
 
 import websockets
-from dotenv import load_dotenv
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if BASE_DIR not in sys.path:
@@ -185,11 +184,8 @@ class RealTimeSignalObserver:
                 }
                 if headers:
                     connect_kwargs["additional_headers"] = headers
-                target_url = self.ws_url
-                token = (headers.get("X-API-Key") or "").strip()
-                if token and "?" not in target_url:
-                    target_url = f"{target_url}?api_key={token}"
-                async with websockets.connect(target_url, **connect_kwargs) as ws:
+                # Token travels only in the X-API-Key header (never the query string, which gets logged).
+                async with websockets.connect(self.ws_url, **connect_kwargs) as ws:
                     logger.info(f"[WebSocket Observer] Connected to live signal stream at {self.ws_url}!")
                     backoff = 1.0
 

@@ -1,8 +1,9 @@
 """
 Unified Multi-Strategy Behavior Tree & Signal Registry (strategy_engine_registry.py)
 ====================================================================================
-Adapts ALL 9 strategies in `gotti-visualize/strategies/` into a single causal,
-bar-by-bar execution engine that emits:
+Adapts the 16 strategies in STRATEGY_CATALOG (8 classic intraday strategies from
+`gotti-visualize/strategies/` + 7 signal-theory DSP strategies + Kurisko Quad) into a
+single causal, bar-by-bar execution engine that emits:
   - Strategy-specific Unreal-style Behavior Tree topology (`bt_nodes`, `bt_edges`)
   - Per-bar node states, active animated edges, live metrics, and click-to-inspect explanations
   - Strategy-specific price overlays (channels, ORB, Fib Golden Pocket, VWAP/EMAs, whole numbers)
@@ -19,6 +20,17 @@ Strategies included:
   7. pb_vwap_ema        — PB Investing VWAP Retest & 8 EMA Momentum Scalp
   8. lance_scalps       — Lance Breitstein In-Play (3x RVOL Breakout & Exhaustion)
   9. macd_momentum      — MACD Crossover & Zero-Line Momentum (EMA 200 Trend Filter)
+ 10. epfft_scalp        — Causal End-Point FFT Trough Reversal
+ 11. kalman_innovation  — Kalman Filter Innovation ±2σ Fade
+ 12. detrended_fft_cycle— Detrended FFT Dominant Cycle
+ 13. snr_regime         — Signal-to-Noise Ratio Regime
+ 14. wavelet_dwt        — Wavelet (db4) Multi-Resolution Trend
+ 15. savgol_hp_trend    — Savitzky-Golay / Hodrick-Prescott Secular Trend
+ 16. macro_xcorr        — Macro Lead-Lag Cross-Correlation (needs a real NASDAQ/QQQ
+                          column; disabled otherwise)
+
+Every bar in a trace carries `action` (label), `action_kind` (ENTRY / EXIT / PARTIAL)
+and `action_dir` (+1 long / -1 short) so executors never parse label text.
 """
 
 from __future__ import annotations
@@ -30,13 +42,8 @@ import numpy as np
 import pandas as pd
 
 from strategies.kurisko_quad_rotation import (
-    KuriskoConfig,
-    HolyGrailConfig,
-    HolyGrailQuadDivergence,
     compute_kurisko_indicators,
     add_organized_channel_features,
-    evaluate_bull_flag_2020,
-    evaluate_bear_flag_short,
 )
 from strategies.signal_therory.filters import (
     causal_epfft,
@@ -47,6 +54,26 @@ from strategies.signal_therory.filters import (
     causal_savgol_hp,
     causal_macro_xcorr,
 )
+
+
+def classify_action(action: Optional[str], dir_before: int, dir_after: int) -> Tuple[Optional[str], int]:
+    """
+    Explicit execution semantics for a bar's `action`, derived from the position
+    direction before/after the bar instead of parsing the label text:
+      ("ENTRY", +1/-1)   flat -> position (direction of the NEW position)
+      ("EXIT", +1/-1)    position -> flat (direction of the CLOSED position)
+      ("PARTIAL", +1/-1) position kept, reduced / stop moved (e.g. TP1 scale-out)
+      (None, 0)          no action
+    """
+    if not action:
+        return None, 0
+    if dir_before == 0 and dir_after != 0:
+        return "ENTRY", int(dir_after)
+    if dir_before != 0 and dir_after == 0:
+        return "EXIT", int(dir_before)
+    if dir_before != 0 and dir_after != 0:
+        return "PARTIAL", int(dir_before)
+    return None, 0
 
 
 def _cf(val, default=None):
@@ -281,7 +308,7 @@ STRATEGY_CATALOG: List[Dict[str, Any]] = [
         "name": "Macro Lead-Lag Cross-Correlation",
         "short": "MACRO XCORR",
         "category": "Signal Theory / Lead-Lag",
-        "description": "NASDAQ + Inverted VXN/VIX Composite Impulse & Rolling Lead-Lag Coupling (ρ*, τ*, Fisher-Z)",
+        "description": "NASDAQ + Inverted VXN/VIX Composite Impulse & Rolling Lead-Lag Coupling (ρ*, τ*, Fisher-Z). Disabled (never fires) unless the bars carry a real NASDAQ/QQQ column.",
         "osc_title": "MACRO COUPLING ρ* & SMOOTHED RISK-ON IMPULSE M̃",
         "osc_range": [-3, 3],
         "osc_zones": [[0.55, 3.0, "rgba(0,230,118,0.08)"], [-3.0, -1.0, "rgba(255,59,92,0.08)"]],
@@ -300,8 +327,8 @@ STRATEGY_BY_ID = {s["id"]: s for s in STRATEGY_CATALOG}
 # ==============================================================================
 
 def enrich_all_indicators(df: pd.DataFrame) -> pd.DataFrame:
-    """Adds universal indicators needed across all 9 strategies (strictly causal)."""
-    out = compute_kurisko_indicators(df, macro_k_smooth=10)
+    """Adds the universal indicators every strategy in STRATEGY_CATALOG needs (strictly causal)."""
+    out = compute_kurisko_indicators(df, macro_k_smooth=1)
     out = add_organized_channel_features(out, window=25, band_std=1.75, r2_min=0.35)
 
     c = out["close"].astype(float)
@@ -360,15 +387,29 @@ def enrich_all_indicators(df: pd.DataFrame) -> pd.DataFrame:
     for k, v_s in causal_savgol_hp(c, window=sg_win).items():
         out[k] = v_s
 
+    # Macro lead-lag needs a REAL NASDAQ/QQQ series aligned to these bars. Without one the
+    # strategy is disabled (neutral columns, never fires) instead of correlating the stock
+    # with its own lag. No bfill anywhere: back-filling leaks future bars into the past.
     xc_win = min(40, max(12, len(out) // 3))
-    n_col = out["nasdaq"].astype(float) if "nasdaq" in out.columns else c.shift(1).bfill()
-    v_col = (
-        out["vix"].astype(float)
-        if "vix" in out.columns
-        else (c.pct_change().rolling(10, min_periods=2).std().bfill().fillna(0.01) * 1000.0 + 15.0)
-    )
-    for k, v_s in causal_macro_xcorr(c, n_col, v_col, window=xc_win, max_lag=4).items():
-        out[k] = v_s
+    n_name = next((col for col in ("nasdaq", "qqq", "QQQ") if col in out.columns), None)
+    if n_name is not None and out[n_name].notna().any():
+        n_col = out[n_name].astype(float)
+        v_col = (
+            out["vix"].astype(float)
+            if "vix" in out.columns
+            else (c.pct_change().rolling(10, min_periods=2).std().fillna(0.01) * 1000.0 + 15.0)
+        )
+        for k, v_s in causal_macro_xcorr(c, n_col, v_col, window=xc_win, max_lag=4).items():
+            out[k] = v_s
+        out["macro_xcorr_enabled"] = True
+    else:
+        for k in ("r_stock", "z_nasdaq", "z_vix", "z_stock", "macro_signal", "macro_impulse_raw",
+                  "best_corr", "fisher_z", "fisher_stat"):
+            out[k] = np.nan
+        out["macro_impulse"] = 0.0
+        out["best_lag"] = 0
+        out["lag_stable"] = False
+        out["macro_xcorr_enabled"] = False
 
     return out
 
@@ -435,11 +476,15 @@ def run_generic_strategy_trace(
     meta: Dict[str, Any],
     tf: str,
     base_risk: float = 250.0,
+    eod_on_last_bar: bool = True,
 ) -> Dict[str, Any]:
     """
-    Causal bar-by-bar simulation and Behavior Tree trace generator for the 8
-    non-Kurisko strategies (Market Reactor, Institutional V, High-Beta Open,
-    Liquidity Sweep, MTF Fib, PB VWAP/8EMA, Lance Scalps, MACD Momentum).
+    Causal bar-by-bar simulation and Behavior Tree trace generator for every
+    non-Kurisko strategy in STRATEGY_CATALOG (classic intraday + signal-theory).
+
+    `eod_on_last_bar` force-closes any open position on the final bar (backtest /
+    replay semantics). The live engine passes False: there the final bar is just the
+    latest bar, and closing on it would flatten every live entry one bar later.
     """
     spec_map = {
         "market_reactor": (
@@ -571,6 +616,7 @@ def run_generic_strategy_trace(
         prev_macd, prev_sig = float(prev["macd"]), float(prev["macd_signal"])
 
         pos_before = pos is not None
+        dir_before = int(pos["direction"]) if pos is not None else 0
         action: Optional[str] = None
         active_edges: List[str] = ["root->selector"]
 
@@ -578,7 +624,7 @@ def run_generic_strategy_trace(
         stop_hit = tp_hit = be_hit = eod_hit = False
         if pos is not None:
             active_edges.append("selector->manage")
-            is_eod = (ts.hour == 15 and ts.minute >= 55) or (i == len(df) - 1)
+            is_eod = (ts.hour == 15 and ts.minute >= 55) or (eod_on_last_bar and i == len(df) - 1)
             if is_eod:
                 eod_hit = True
                 px = c_p
@@ -891,6 +937,9 @@ def run_generic_strategy_trace(
 
         if action:
             events_out.append({"bar": i, "time": t_str, "type": action, "price": _cf(c_p), "side": "ACTION"})
+        action_kind, action_dir = classify_action(
+            action, dir_before, int(pos["direction"]) if pos is not None else 0
+        )
 
         unrealized = 0.0
         pos_dict = None
@@ -1048,6 +1097,8 @@ def run_generic_strategy_trace(
             "best_corr": _cf(row.get("best_corr"), 0.0) or 0.0,
             "macro_impulse": _cf(row.get("macro_impulse"), 0.0) or 0.0,
             "action": action,
+            "action_kind": action_kind,
+            "action_dir": action_dir,
             "pos": pos_dict,
             "realized_pnl": round(cum_realized, 2),
             "unrealized_pnl": round(unrealized, 2),

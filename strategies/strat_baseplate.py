@@ -2,16 +2,18 @@ import sys
 import os
 from typing import Optional
 import pandas as pd
-from datetime import datetime, timedelta
 from lumibot.strategies.strategy import Strategy
 from lumibot.entities import Asset
-from dotenv import load_dotenv
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _REPO_ROOT not in sys.path:
+    sys.path.append(_REPO_ROOT)
 from plot_mixin import PlottableStrategyMixin
 from risk_management import optimize_sl_tp, calculate_atr, calculate_trailing_stop, ATRRiskLevels
+from gotti_env import load_gotti_env
 
-load_dotenv()
+load_gotti_env()
 
 # Ensure singleton module registration across both 'strategies.strat_baseplate' and 'strat_baseplate'
 if __name__ == "strategies.strat_baseplate" and "strat_baseplate" not in sys.modules:
@@ -282,8 +284,6 @@ class StrategyBaseplate(Strategy, PlottableStrategyMixin):
 
     def get_plot_spec(self):
         """Describe this strategy's visualization using the plotting pipeline."""
-        import yfinance as yf
-        import warnings
         from plots.plot_spec import PlotSpec, CandlestickLayer
 
         ticker = self.parameters.get("Ticker")

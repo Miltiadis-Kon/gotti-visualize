@@ -6,31 +6,41 @@ engine on Demo presets OR live/historical MySQL `gotti.news` / `gotti.signals`
 tickers via Alpaca IEX, returning full bar-by-bar OHLCV, indicators, organized
 channel geometry, live P&L, and Unreal-style Behavior Tree node states!
 
-Run:
-    e:\\repos\\gotti-visualize\\venv\\Scripts\\python.exe -m uvicorn kurisko_terminal_server:app --app-dir e:\\repos\\gotti-visualize --host 127.0.0.1 --port 8506
+Run (from the repo folder; config comes from the root .env via gotti_env.py):
+    .\\venv\\Scripts\\python.exe -m uvicorn kurisko_terminal_server:app --host 127.0.0.1 --port 8506
+
+Auth: /api/live/* needs header X-API-Key == TERMINAL_API_KEY; /ws/live?auto_trade=true needs
+the same key as the first WS message {"type": "auth", "api_key": ...} or as the
+Sec-WebSocket-Protocol value. Both refuse everything when TERMINAL_API_KEY is unset.
 """
 
 from __future__ import annotations
 
 import os
+import re
 import sys
+import hmac
 import json
+import time
 import asyncio
+import threading
 from datetime import datetime, date, timedelta
 from typing import Dict, List, Optional, Any, Tuple
 
 import numpy as np
 import pandas as pd
-from fastapi import FastAPI, Query, WebSocket, WebSocketDisconnect, Body
+from fastapi import FastAPI, Query, WebSocket, WebSocketDisconnect, Body, Depends, Header, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from dotenv import load_dotenv
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 if BASE_DIR not in sys.path:
     sys.path.insert(0, BASE_DIR)
 
-load_dotenv(os.path.join(BASE_DIR, ".env"))
+from gotti_env import load_gotti_env, alpaca_keys, db_params
+
+load_gotti_env()
 
 from strategies.kurisko_quad_rotation import (
     KuriskoConfig,
@@ -46,9 +56,51 @@ from strategy_engine_registry import (
     STRATEGY_BY_ID,
     enrich_all_indicators,
     run_generic_strategy_trace,
+    classify_action,
 )
 
 app = FastAPI(title="G Terminal — Multi-Strategy & Live Engine API")
+
+# The UI is served by this app (same-origin), so CORS is only opened to local dev origins.
+LOCAL_ORIGIN_REGEX = r"^https?://(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$"
+app.add_middleware(
+    CORSMiddleware,
+    allow_origin_regex=LOCAL_ORIGIN_REGEX,
+    allow_credentials=False,
+    allow_methods=["GET", "POST"],
+    allow_headers=["Content-Type", "X-API-Key"],
+)
+
+
+# ==============================================================================
+# AUTH: every /api/live/* route and the /ws/live auto_trade path need X-API-Key
+# == TERMINAL_API_KEY. Fails closed when the key is not configured.
+# ==============================================================================
+
+def _terminal_key_valid(candidate: Optional[str]) -> bool:
+    expected = os.getenv("TERMINAL_API_KEY", "")
+    if not expected or not candidate:
+        return False
+    return hmac.compare_digest(candidate.encode("utf-8"), expected.encode("utf-8"))
+
+
+def require_terminal_key(x_api_key: Optional[str] = Header(None, alias="X-API-Key")) -> None:
+    if not os.getenv("TERMINAL_API_KEY"):
+        raise HTTPException(status_code=503, detail="TERMINAL_API_KEY is not configured on the server")
+    if not _terminal_key_valid(x_api_key):
+        raise HTTPException(status_code=401, detail="Invalid or missing X-API-Key")
+
+
+def _ws_origin_allowed(ws: WebSocket) -> bool:
+    """Blocks cross-site WebSocket hijacking: Origin must be this host or a localhost origin."""
+    origin = ws.headers.get("origin")
+    if not origin:
+        return True  # non-browser client
+    host = ws.headers.get("host", "")
+    if origin.split("://", 1)[-1] == host:
+        return True
+    return re.match(LOCAL_ORIGIN_REGEX, origin) is not None
+
 
 STATIC_DIR = os.path.join(BASE_DIR, "static", "kurisko_terminal")
 os.makedirs(STATIC_DIR, exist_ok=True)
@@ -110,7 +162,7 @@ def build_textbook_demo(direction: int = 1) -> tuple[pd.DataFrame, Dict[str, Any
         {"open": opens, "high": highs, "low": lows, "close": closes, "volume": np.full(len(idx), 18500.0)},
         index=idx,
     )
-    df = compute_kurisko_indicators(df, macro_k_smooth=3)
+    df = compute_kurisko_indicators(df, macro_k_smooth=1)
     df = add_organized_channel_features(df, window=25, band_std=1.75, r2_min=0.35)
 
     if direction == 1:
@@ -150,14 +202,10 @@ def build_textbook_demo(direction: int = 1) -> tuple[pd.DataFrame, Dict[str, Any
 def fetch_mysql_news_tickers() -> List[Dict[str, Any]]:
     try:
         import pymysql
-        conn = pymysql.connect(
-            host=os.getenv("DB_HOST", "127.0.0.1"),
-            port=int(os.getenv("DB_PORT", "3306")),
-            user=os.getenv("DB_USER", "root"),
-            password=os.getenv("DB_PASSWORD", ""),
-            database=os.getenv("DB_NAME", "gotti"),
-            connect_timeout=4,
-        )
+        conn = pymysql.connect(**db_params(), connect_timeout=4)
+    except Exception:
+        return []
+    try:
         cur = conn.cursor()
         cur.execute(
             """
@@ -185,10 +233,11 @@ def fetch_mysql_news_tickers() -> List[Dict[str, Any]]:
                 except Exception:
                     pass
             rows.append({"ticker": tkr, "date": str(d), "sentiment": pol, "headline": headline})
-        conn.close()
         return rows
     except Exception:
         return []
+    finally:
+        conn.close()
 
 
 def fetch_alpaca_session(ticker: str, session_date: str, tf: str) -> pd.DataFrame:
@@ -196,8 +245,7 @@ def fetch_alpaca_session(ticker: str, session_date: str, tf: str) -> pd.DataFram
     from alpaca.data.requests import StockBarsRequest
     from alpaca.data.timeframe import TimeFrame, TimeFrameUnit
 
-    api_key = os.getenv("ALPACA_API_KEY") or os.getenv("APCA_API_KEY_PAPER")
-    api_secret = os.getenv("ALPACA_API_SECRET") or os.getenv("APCA_API_SECRET_KEY_PAPER")
+    api_key, api_secret = alpaca_keys()
     client = StockHistoricalDataClient(api_key, api_secret)
 
     target_d = pd.to_datetime(session_date).date()
@@ -279,6 +327,7 @@ def build_trace_payload(
         in_session_window = (10 * 60 <= hm < 15 * 60)
 
         pos_before = hg.pos is not None
+        dir_before = int(hg.pos.direction) if hg.pos is not None else 0
         action = None
         bull_flag_sig = None
         bear_flag_sig = None
@@ -299,6 +348,9 @@ def build_trace_payload(
         if action:
             events_out.append({"bar": i, "time": bar_time_str, "type": action, "price": _clean_float(row["close"]), "side": "ACTION"})
         prev_l, prev_s = hg.state, hg.short_state
+        action_kind, action_dir = classify_action(
+            action, dir_before, int(hg.pos.direction) if hg.pos is not None else 0
+        )
 
         cum_realized = sum(c.realized_pnl for c in hg.closed) + (hg.pos.realized_pnl if hg.pos else 0.0)
         unrealized = 0.0
@@ -362,8 +414,8 @@ def build_trace_payload(
         if pos_before or hg.pos is not None:
             active_edges.append("selector->manage")
             stop_hit = action in ("PATTERN_LOW_STOP", "PATTERN_HIGH_STOP", "TRAILING_STOP")
-            tp1_hit = action in ("TP1_PARTIAL_OUTSIDE_CHANNEL", "TP1_FULL_OUTSIDE_CHANNEL")
-            trap_hit = action == "TRAPPED_IN_CHANNEL_EXIT"
+            tp1_hit = bool(action) and action.startswith("TP1_")
+            trap_hit = action == "MACRO_ROTATION_EXIT"
             node_states["manage"] = {
                 "status": "ACTIVE",
                 "subtitle": f"{action or ('RUNNER TRAIL' if (pos_dict and pos_dict['tp1_taken']) else 'HOLDING')}",
@@ -373,7 +425,7 @@ def build_trace_payload(
                     "TP1 Taken": "YES (50%)" if (pos_dict and pos_dict["tp1_taken"]) else ("YES" if tp1_hit else "NO"),
                     "Unrealized": f"${unrealized:+,.2f}",
                 },
-                "why": "Position manager runs every bar before any new entry scan: checks Hard/Trail Stop -> Outside-Channel TP1 -> Trapped Fail-Safe -> Ratchets Runner Trail.",
+                "why": "Position manager runs every bar before any new entry scan: checks Hard/Trail Stop -> first 9,3 rotation to 80/20 (bigger-trend check) -> TP1 -> Ratchets Runner Trail.",
             }
             if stop_hit:
                 active_edges.append("manage->stop_check")
@@ -394,7 +446,7 @@ def build_trace_payload(
                 "status": "TRIGGERED" if (tp1_hit or trap_hit) else ("DONE" if (pos_dict and pos_dict["tp1_taken"]) else "WAITING"),
                 "subtitle": action if (tp1_hit or trap_hit) else f"9,3={d9:.1f} (Need 80/20)",
                 "metrics": {"D(9,3)": f"{d9:.1f}", "D(60,10)": f"{d60:.1f}", "Outside Ch": str(bool(row.get("outside_up_channel") or row.get("outside_down_channel")))},
-                "why": "Scales out 50% on first 9,3 >= 80 (Long) or <= 20 (Short) strictly OUTSIDE channel. If 9,3 exhausts while still trapped inside channel with 60,10 pinned, fires Trapped Fail-Safe.",
+                "why": "On the first 9,3 rotation to 80 (Long) / 20 (Short) the bigger trend is checked. Counter-trend bounce (wrong side of the 200 EMA, 60,10 falling or under 30, price under the 20/50 EMA): take profits and move the stop to breakeven. With the trend (beyond the 200 EMA and VWAP): wider trail, exit timed by the 60,10 rotation. Otherwise: scale out 50% and trail the rest.",
             }
             node_states["runner_trail"] = {
                 "status": "ACTIVE" if (pos_dict and pos_dict["tp1_taken"]) else "IDLE",
@@ -477,16 +529,16 @@ def build_trace_payload(
             "why": "RockBot V3.0 Trend Router: Enables 20/20 Bull & Bear Flags only when ADX(14) >= 20 (trending regime) with strict 40,4 strength grading.",
         }
         node_states["bull_flag"] = {
-            "status": "TRIGGERED" if bull_flag_sig else ("PASS" if d60 >= 80 else "IDLE"),
+            "status": "TRIGGERED" if bull_flag_sig else ("PASS" if d60 >= k_cfg.flag_macro_min else "IDLE"),
             "subtitle": f"60,10={d60:.0f} | 40,4={d40:.0f}",
-            "metrics": {"D(60,10)": f"{d60:.1f} (>=80)", "D(40,4)": f"{d40:.1f} (>=80)", "D(9,3)": f"{d9:.1f} (<=20)", "Signal": bull_flag_sig.reason if bull_flag_sig else "None"},
-            "why": "20/20 Bull Flag: 60,10 & 40,4 embedded >= 80, price holds 20 EMA, 9,3 dips <= 20, gated by SPY > VWAP & Positive/Neutral sentiment.",
+            "metrics": {"D(60,10)": f"{d60:.1f} (>=85, ideal 90+)", "D(40,4)": f"{d40:.1f} (>=80)", "D(9,3)": f"{d9:.1f} (touch 20)", "Signal": bull_flag_sig.reason if bull_flag_sig else "None"},
+            "why": "20/20 Bull Flag: price above the 50 EMA, 60,10 embedded >= 85 (ideal 90+), buy when price touches the 20 EMA OR 9,3 touches 20 (whichever comes first), first profits on the first candle out of the flag, gated by SPY > VWAP & Positive/Neutral sentiment.",
         }
         node_states["bear_flag"] = {
-            "status": "TRIGGERED" if bear_flag_sig else ("PASS" if d60 <= 20 else "IDLE"),
+            "status": "TRIGGERED" if bear_flag_sig else ("PASS" if d60 <= k_cfg.bear_macro_entry_max else "IDLE"),
             "subtitle": f"60,10={d60:.0f} | 40,4={d40:.0f}",
-            "metrics": {"D(60,10)": f"{d60:.1f} (<=20)", "D(40,4)": f"{d40:.1f} (<=20)", "D(9,3)": f"{d9:.1f} (>=80)", "Signal": bear_flag_sig.reason if bear_flag_sig else "None"},
-            "why": "Bear Flag Short: Close < 200 EMA, 60,10 & 40,4 pinned <= 20, 9,3 counter-rotates >= 80, gated by SPY < VWAP & Negative sentiment.",
+            "metrics": {"D(60,10)": f"{d60:.1f} (<=30)", "D(40,4)": f"{d40:.1f} (<=20)", "D(9,3)": f"{d9:.1f} (>=80)", "Signal": bear_flag_sig.reason if bear_flag_sig else "None"},
+            "why": "Bear Flag Short: Close < 200 EMA, 60,10 stuck under 20-30, sell each 9,3 rotation up to 80, gated by SPY < VWAP & Negative sentiment.",
         }
 
         # Branch 4: Wait
@@ -556,6 +608,8 @@ def build_trace_payload(
             "d_40_4": d40,
             "d_60_10": d60,
             "action": action,
+            "action_kind": action_kind,
+            "action_dir": action_dir,
             "pos": pos_dict,
             "realized_pnl": round(cum_realized, 2),
             "unrealized_pnl": round(unrealized, 2),
@@ -605,12 +659,15 @@ def build_trace_payload(
     }
 
 
-def _dispatch_strategy(strategy: str, df: pd.DataFrame, meta: Dict[str, Any], tf: str, base_risk: float) -> Dict[str, Any]:
+def _dispatch_strategy(
+    strategy: str, df: pd.DataFrame, meta: Dict[str, Any], tf: str, base_risk: float, live: bool = False
+) -> Dict[str, Any]:
+    """`live=True` keeps positions open on the latest bar (no end-of-data force close)."""
     strat_id = strategy if strategy in STRATEGY_BY_ID else "kurisko_quad"
     if strat_id == "kurisko_quad":
         return build_trace_payload(df, meta, tf=tf, base_risk=base_risk)
     df_rich = enrich_all_indicators(df)
-    return run_generic_strategy_trace(strat_id, df_rich, meta, tf=tf, base_risk=base_risk)
+    return run_generic_strategy_trace(strat_id, df_rich, meta, tf=tf, base_risk=base_risk, eod_on_last_bar=not live)
 
 
 # ==============================================================================
@@ -619,10 +676,9 @@ def _dispatch_strategy(strategy: str, df: pd.DataFrame, meta: Dict[str, Any], tf
 
 def _get_trading_client():
     from alpaca.trading.client import TradingClient
-    api_key = os.getenv("ALPACA_API_KEY") or os.getenv("APCA_API_KEY_PAPER")
-    api_secret = os.getenv("ALPACA_API_SECRET") or os.getenv("APCA_API_SECRET_KEY_PAPER")
+    api_key, api_secret = alpaca_keys()
     if not api_key or not api_secret:
-        raise RuntimeError("Missing Alpaca Paper API keys in .env")
+        raise RuntimeError("Missing Alpaca keys: set VISUALIZE_ALPACA_API_KEY/SECRET in the root .env (E:/repos/.env)")
     return TradingClient(api_key, api_secret, paper=True)
 
 
@@ -662,6 +718,8 @@ def _submit_paper_order(ticker: str, side: str, qty: int, stop_loss: Optional[fl
     from alpaca.trading.requests import MarketOrderRequest, TakeProfitRequest, StopLossRequest
     from alpaca.trading.enums import OrderSide, TimeInForce, OrderClass
 
+    if side.lower() not in ("buy", "sell", "flatten"):
+        raise ValueError(f"Unsupported side '{side}' (expected buy, sell or flatten)")
     tc = _get_trading_client()
     tkr = ticker.upper().strip()
     if side.lower() == "flatten":
@@ -754,12 +812,12 @@ def api_session(
     return JSONResponse(_dispatch_strategy(strategy, df, meta, tf=tf, base_risk=base_risk))
 
 
-@app.get("/api/live/account")
+@app.get("/api/live/account", dependencies=[Depends(require_terminal_key)])
 def api_live_account():
     return JSONResponse(_fetch_live_account_snapshot())
 
 
-@app.post("/api/live/order")
+@app.post("/api/live/order", dependencies=[Depends(require_terminal_key)])
 def api_live_order(payload: Dict[str, Any] = Body(...)):
     try:
         res = _submit_paper_order(
@@ -779,6 +837,12 @@ def api_live_order(payload: Dict[str, Any] = Body(...)):
 # ==============================================================================
 
 LOGS_DIR = os.path.join(BASE_DIR, "logs")
+EXTRA_LOGS_DIR = os.path.join(BASE_DIR, "db_logs")
+
+
+@app.get("/health")
+def api_health():
+    return {"status": "healthy", "service": "g-terminal", "port": 8506}
 
 
 def _compute_trade_metrics(trades: List[Dict[str, Any]], initial_capital: float = 100_000.0) -> Dict[str, Any]:
@@ -833,21 +897,26 @@ def _compute_trade_metrics(trades: List[Dict[str, Any]], initial_capital: float 
 
 @app.get("/api/history/files")
 def api_history_files():
-    """Lists all saved historical trade log CSVs in `logs/` (newest first)."""
+    """Lists all saved historical trade log CSVs in `logs/` and `db_logs/` (newest first)."""
     files = []
-    if os.path.isdir(LOGS_DIR):
-        for fname in sorted(os.listdir(LOGS_DIR), reverse=True):
-            if fname.endswith(".csv") and "trades" in fname.lower():
-                fpath = os.path.join(LOGS_DIR, fname)
-                try:
-                    df = pd.read_csv(fpath)
-                    files.append({
-                        "file": fname,
-                        "trades": int(len(df)),
-                        "modified": datetime.fromtimestamp(os.path.getmtime(fpath)).strftime("%Y-%m-%d %H:%M"),
-                    })
-                except Exception:
+    seen = set()
+    for ldir in (LOGS_DIR, EXTRA_LOGS_DIR):
+        if os.path.isdir(ldir):
+            for fname in sorted(os.listdir(ldir), reverse=True):
+                if fname in seen:
                     continue
+                if fname.endswith(".csv") and "trades" in fname.lower():
+                    fpath = os.path.join(ldir, fname)
+                    try:
+                        df = pd.read_csv(fpath)
+                        seen.add(fname)
+                        files.append({
+                            "file": fname,
+                            "trades": int(len(df)),
+                            "modified": datetime.fromtimestamp(os.path.getmtime(fpath)).strftime("%Y-%m-%d %H:%M"),
+                        })
+                    except Exception:
+                        continue
     return JSONResponse({"files": files})
 
 
@@ -857,7 +926,11 @@ def api_history_trades(file: str = Query(...)):
     safe_name = os.path.basename(file)
     fpath = os.path.join(LOGS_DIR, safe_name)
     if not os.path.isfile(fpath):
-        return JSONResponse({"error": f"File not found: {safe_name}"}, status_code=404)
+        alt_path = os.path.join(EXTRA_LOGS_DIR, safe_name)
+        if os.path.isfile(alt_path):
+            fpath = alt_path
+        else:
+            return JSONResponse({"error": f"File not found: {safe_name}"}, status_code=404)
 
     df = pd.read_csv(fpath)
     trades = []
@@ -893,7 +966,7 @@ def api_history_trades(file: str = Query(...)):
 @app.post("/api/backtest/run")
 def api_backtest_run(payload: Dict[str, Any] = Body(...)):
     """
-    Runs a fast on-demand historical backtest for ANY of the 9 strategies across
+    Runs a fast on-demand historical backtest for any strategy in STRATEGY_CATALOG across
     the selected lookback days and tickers (either custom symbols or MySQL news tickers),
     saves the trade log CSV to `logs/`, and returns full metrics + all executed trades.
     """
@@ -914,8 +987,7 @@ def api_backtest_run(payload: Dict[str, Any] = Body(...)):
     from alpaca.data.requests import StockBarsRequest
     from alpaca.data.timeframe import TimeFrame, TimeFrameUnit
 
-    api_key = os.getenv("ALPACA_API_KEY") or os.getenv("APCA_API_KEY_PAPER")
-    api_secret = os.getenv("ALPACA_API_SECRET") or os.getenv("APCA_API_SECRET_KEY_PAPER")
+    api_key, api_secret = alpaca_keys()
     client = StockHistoricalDataClient(api_key, api_secret)
 
     end_dt = datetime.now() - timedelta(minutes=16)
@@ -1085,7 +1157,7 @@ def _fetch_ticker_intel(ticker: str) -> Dict[str, Any]:
                     "source": "Kurisko Blueprint",
                     "sentiment": "POSITIVE" if tkr == "DEMO_LONG" else "NEGATIVE",
                     "title": "Textbook 08/08 Quad Divergence — Organized Channel Pullback & Breakout Runner",
-                    "summary": "All 4 stochastic bands drop below 20 inside a downward channel, stage a relief bounce, print a divergence hook inside the channel, and scale 50% outside the channel at 9,3 >= 80.",
+                    "summary": "All 4 stochastic bands drop below 20 inside a downward channel, stage a relief bounce, print a divergence hook inside the channel, take first profits when the 9,3 rotates back above 80, and trail the rest (exit timing depends on the bigger trend).",
                     "url": "",
                 }
             ],
@@ -1104,16 +1176,10 @@ def _fetch_ticker_intel(ticker: str) -> Dict[str, Any]:
     sources_used: List[str] = []
 
     # 1. Try MySQL `gotti` DB first (news, fundamental_analysis, signals, available_tickers)
+    conn = None
     try:
         import pymysql
-        conn = pymysql.connect(
-            host=os.getenv("DB_HOST", "127.0.0.1"),
-            port=int(os.getenv("DB_PORT", "3306")),
-            user=os.getenv("DB_USER", "root"),
-            password=os.getenv("DB_PASSWORD", ""),
-            database=os.getenv("DB_NAME", "gotti"),
-            connect_timeout=2,
-        )
+        conn = pymysql.connect(**db_params(), connect_timeout=2)
         cur = conn.cursor()
         cur.execute("SELECT name, exchange, sector FROM available_tickers WHERE ticker = %s LIMIT 1", (tkr,))
         row_at = cur.fetchone()
@@ -1153,10 +1219,12 @@ def _fetch_ticker_intel(ticker: str) -> Dict[str, Any]:
                 "headline": str(s_obj.get("headline", "")),
                 "sentiment": str(s_obj.get("news_sentiment", sp)).upper(),
             })
-        conn.close()
         sources_used.append("MySQL")
     except Exception:
         pass
+    finally:
+        if conn is not None:
+            conn.close()
 
     # 2. Enrich / fallback via yfinance (always gives rich live fundamentals + latest headlines)
     try:
@@ -1223,8 +1291,7 @@ def _fetch_ticker_intel(ticker: str) -> Dict[str, Any]:
         try:
             from alpaca.data.historical import NewsClient
             from alpaca.data.requests import NewsRequest
-            api_key = os.getenv("ALPACA_API_KEY") or os.getenv("APCA_API_KEY_PAPER")
-            api_secret = os.getenv("ALPACA_API_SECRET") or os.getenv("APCA_API_SECRET_KEY_PAPER")
+            api_key, api_secret = alpaca_keys()
             if api_key and api_secret:
                 nc = NewsClient(api_key, api_secret)
                 n_res = nc.get_news(NewsRequest(symbols=tkr, limit=10))
@@ -1268,6 +1335,43 @@ async def api_ticker_intel(ticker: str = Query("NVDA")):
     return JSONResponse(data)
 
 
+# Duplicate-order guard shared by ALL /ws/live connections, so a browser reconnect
+# (or a second tab) never re-submits the order for a bar that already traded.
+_EXECUTED_BARS: Dict[str, float] = {}
+_EXECUTED_BARS_LOCK = threading.Lock()
+_EXECUTED_BARS_TTL_S = 2 * 24 * 3600
+
+
+def _claim_bar_for_order(ticker: str, session_date: str, bar_time: str) -> bool:
+    """Atomically claims (ticker, bar). Returns False if any connection already traded it."""
+    key = f"{ticker}|{session_date}|{bar_time}"
+    now = time.time()
+    with _EXECUTED_BARS_LOCK:
+        for k in [k for k, t in _EXECUTED_BARS.items() if now - t > _EXECUTED_BARS_TTL_S]:
+            del _EXECUTED_BARS[k]
+        if key in _EXECUTED_BARS:
+            return False
+        _EXECUTED_BARS[key] = now
+        return True
+
+
+def _auto_trade_order(tkr: str, latest_bar: Dict[str, Any]) -> Optional[Tuple[str, int, Optional[float], Optional[float]]]:
+    """
+    Maps the bar's explicit (action_kind, action_dir) to an order:
+      ENTRY +1 -> buy, ENTRY -1 -> sell (short), EXIT -> flatten.
+    PARTIAL (TP1 scale-out / stop ratchet) sends nothing: the broker bracket legs manage it.
+    """
+    kind = latest_bar.get("action_kind")
+    direction = int(latest_bar.get("action_dir") or 0)
+    if kind == "ENTRY" and direction in (1, -1):
+        pos_info = latest_bar.get("pos") or {}
+        qty = int(pos_info.get("shares") or 1)
+        return ("buy" if direction == 1 else "sell", qty, pos_info.get("stop_price"), pos_info.get("tp_price"))
+    if kind == "EXIT":
+        return ("flatten", 1, None, None)
+    return None
+
+
 @app.websocket("/ws/live")
 async def ws_live_engine(
     ws: WebSocket,
@@ -1279,16 +1383,69 @@ async def ws_live_engine(
 ):
     """
     Real-time live engine loop over WebSocket:
-      - Streams latest Alpaca bars, live Behavior Tree state, and Paper Account telemetry every 5s
-      - When `auto_trade=true`, automatically submits Paper orders on fresh Entry/Exit signals (deduped per bar)
+      - Streams latest Alpaca bars and live Behavior Tree state every 5s
+      - Paper-account telemetry is only included once the client is authenticated
+      - `auto_trade=true` REQUIRES the TERMINAL_API_KEY, sent either as the
+        Sec-WebSocket-Protocol value or as the first message
+        `{"type": "auth", "api_key": "..."}` (never in the query string).
+        Orders are deduped per (ticker, bar) across all connections.
     """
-    await ws.accept()
-    last_executed_bar_key: Optional[str] = None
+    if not _ws_origin_allowed(ws):
+        await ws.close(code=1008)
+        return
+
+    offered = ws.scope.get("subprotocols") or []
+    proto_key = next((p for p in offered if _terminal_key_valid(p)), None)
+    await ws.accept(subprotocol=proto_key)
+    authed = proto_key is not None
     tkr = ticker.upper().strip()
 
+    if auto_trade and not authed:
+        try:
+            first = await asyncio.wait_for(ws.receive_json(), timeout=10)
+            authed = isinstance(first, dict) and _terminal_key_valid(str(first.get("api_key") or ""))
+        except Exception:
+            authed = False
+        if not authed:
+            reason = (
+                "TERMINAL_API_KEY is not configured on the server"
+                if not os.getenv("TERMINAL_API_KEY")
+                else "Invalid or missing API key for auto-trade"
+            )
+            try:
+                await ws.send_json({"type": "error", "auth": "required", "error": reason})
+                await ws.close(code=4401)
+            except Exception:
+                pass
+            return
+
+    client_gone = False
+
+    async def _client_listener():
+        """Accepts a late auth message (monitor mode) and notices client disconnects."""
+        nonlocal authed, client_gone
+        try:
+            while True:
+                msg = await ws.receive()
+                if msg.get("type") == "websocket.disconnect":
+                    break
+                try:
+                    obj = json.loads(msg.get("text") or "")
+                except ValueError:
+                    continue
+                if isinstance(obj, dict) and obj.get("type") == "auth" and _terminal_key_valid(str(obj.get("api_key") or "")):
+                    authed = True
+        except Exception:
+            pass
+        finally:
+            client_gone = True
+
+    listener = asyncio.create_task(_client_listener())
+    locked_acct = {"connected": False, "paper": True, "locked": True, "error": "API key required", "positions": []}
+
     try:
-        while True:
-            acct = await asyncio.to_thread(_fetch_live_account_snapshot)
+        while not client_gone:
+            acct = await asyncio.to_thread(_fetch_live_account_snapshot) if authed else locked_acct
             today_str = date.today().strftime("%Y-%m-%d")
 
             if tkr in ("DEMO_LONG", "DEMO_SHORT"):
@@ -1309,27 +1466,19 @@ async def ws_live_engine(
                     "tick_size": 0.01,
                     "atr_stop_mult": 0.35,
                 }
-                payload = await asyncio.to_thread(_dispatch_strategy, strategy, df, meta, tf, base_risk)
+                payload = await asyncio.to_thread(_dispatch_strategy, strategy, df, meta, tf, base_risk, True)
 
             order_event = None
             latest_bar = payload["bars"][-1] if payload["bars"] else None
-            if auto_trade and latest_bar and latest_bar.get("action") and tkr not in ("DEMO_LONG", "DEMO_SHORT"):
-                bar_key = f"{payload['meta']['session_date']}_{latest_bar['time']}_{latest_bar['action']}"
-                if bar_key != last_executed_bar_key:
-                    act = latest_bar["action"]
+            if auto_trade and authed and latest_bar and tkr not in ("DEMO_LONG", "DEMO_SHORT"):
+                order = _auto_trade_order(tkr, latest_bar)
+                if order is not None and _claim_bar_for_order(tkr, payload["meta"]["session_date"], latest_bar["time"]):
+                    side, qty, stop_px, tp_px = order
                     try:
-                        if "ENTRY" in act or "LONG" in act or "BREAKOUT" in act or "SNAPBACK" in act or "BULL" in act:
-                            side = "sell" if ("SHORT" in act or "BEAR" in act) else "buy"
-                            pos_info = latest_bar.get("pos") or {}
-                            qty = int(pos_info.get("shares", 1))
-                            order_event = await asyncio.to_thread(
-                                _submit_paper_order, tkr, side, qty, pos_info.get("stop_price"), pos_info.get("tp_price")
-                            )
-                        elif "STOP" in act or "EXIT" in act or "FLATTEN" in act:
-                            order_event = await asyncio.to_thread(_submit_paper_order, tkr, "flatten", 1)
-                        last_executed_bar_key = bar_key
+                        order_event = await asyncio.to_thread(_submit_paper_order, tkr, side, qty, stop_px, tp_px)
                     except Exception as oe:
-                        order_event = {"status": "ORDER_ERROR", "error": str(oe)}
+                        # The bar stays claimed: a rejected order is reported once, not retried every tick.
+                        order_event = {"status": "ORDER_ERROR", "symbol": tkr, "error": str(oe)}
 
             await ws.send_json({
                 "type": "tick",
@@ -1347,3 +1496,5 @@ async def ws_live_engine(
             await ws.send_json({"type": "error", "error": str(e)})
         except Exception:
             pass
+    finally:
+        listener.cancel()

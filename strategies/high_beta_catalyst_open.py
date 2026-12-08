@@ -91,11 +91,27 @@ def check_7day_consecutive_volatility(
     if df_1d is None or df_1d.empty:
         return False, 0.0, []
 
+    # Normalise Alpaca/yfinance shapes: (symbol, timestamp) MultiIndex rows and
+    # duplicated column names both made row["high"] a Series ("cannot convert
+    # the series to float"), and a non-Datetime index skipped the no-lookahead filter.
+    df = df_1d
+    if isinstance(df.index, pd.MultiIndex):
+        df = df.droplevel(0) if df.index.nlevels > 1 else df
+    if isinstance(df.columns, pd.MultiIndex):
+        df = df.copy()
+        df.columns = df.columns.get_level_values(0)
+    df = df.loc[:, ~df.columns.duplicated()]
+    df.columns = [str(c).lower() for c in df.columns]
+    if not {"high", "low"}.issubset(df.columns):
+        return False, 0.0, []
+    if not isinstance(df.index, pd.DatetimeIndex):
+        try:
+            df = df.set_axis(pd.to_datetime(df.index, utc=True))
+        except (TypeError, ValueError):
+            return False, 0.0, []
+
     # Filter for completed daily bars strictly prior to target_date (no lookahead)
-    if isinstance(df_1d.index, pd.DatetimeIndex):
-        prior_days = df_1d[df_1d.index.date < target_date]
-    else:
-        prior_days = df_1d
+    prior_days = df[df.index.date < target_date]
 
     if len(prior_days) < lookback_days:
         return False, 0.0, []
@@ -103,10 +119,12 @@ def check_7day_consecutive_volatility(
     recent_7 = prior_days.iloc[-lookback_days:]
     daily_ranges = []
 
-    for idx in range(len(recent_7)):
-        row = recent_7.iloc[idx]
-        h = float(row["high"])
-        l = float(row["low"])
+    highs = pd.to_numeric(recent_7["high"], errors="coerce").to_numpy()
+    lows = pd.to_numeric(recent_7["low"], errors="coerce").to_numpy()
+    for h, l in zip(highs, lows):
+        if not (np.isfinite(h) and np.isfinite(l)):
+            return False, float(np.mean(daily_ranges)) if daily_ranges else 0.0, daily_ranges
+        h, l = float(h), float(l)
         rng = (h - l) / l if l > 0 else 0.0
         daily_ranges.append(rng)
         if rng < min_daily_range_pct:

@@ -37,10 +37,8 @@ from dataclasses import dataclass
 import pandas as pd
 import numpy as np
 import mysql.connector
-from dotenv import load_dotenv
 
 from lumibot.entities import Asset
-from lumibot.strategies.strategy import Strategy
 
 # Ensure root paths are in sys.path
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -48,11 +46,12 @@ if BASE_DIR not in sys.path:
     sys.path.insert(0, BASE_DIR)
 
 from strategies.strat_baseplate import StrategyBaseplate
-from strategies.risk_management import optimize_sl_tp, calculate_atr, ATRRiskLevels
+from strategies.risk_management import calculate_atr
 from strategies.key_levels import analyze
 from strategies.trade_tracker import TradeTracker
+from gotti_env import load_gotti_env, db_params
 
-load_dotenv()
+load_gotti_env()
 logger = logging.getLogger("MarketReactor")
 
 
@@ -239,20 +238,7 @@ class MarketReactorClassifier:
 
 def get_mysql_connection():
     """Returns an autocommit MySQL connection to the gotti database."""
-    host = os.getenv("DB_HOST", os.getenv("MYSQL_HOST", "127.0.0.1"))
-    port = int(os.getenv("DB_PORT", os.getenv("MYSQL_PORT", 3306)))
-    user = os.getenv("DB_USER", os.getenv("DB_USERNAME", "root"))
-    password = os.getenv("DB_PASSWORD", "")
-    database = os.getenv("DB_NAME", os.getenv("DB_DATABASE", "gotti"))
-
-    return mysql.connector.connect(
-        host=host,
-        port=port,
-        user=user,
-        password=password,
-        database=database,
-        autocommit=True
-    )
+    return mysql.connector.connect(**db_params(), autocommit=True)
 
 
 def fetch_reactor_signals(
